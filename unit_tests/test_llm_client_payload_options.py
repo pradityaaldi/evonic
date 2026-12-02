@@ -1,7 +1,8 @@
 """Request-payload options and reachability markers for LLMClient.
 
 Covers the opt-in ``chat_template_kwargs`` escape hatch (used by the model ping
-to ask self-hosted thinking models to skip chain-of-thought) and the
+to ask self-hosted thinking models to skip chain-of-thought), the opt-in
+``reasoning_effort`` passthrough for OpenAI-compatible providers, and the
 ``answered`` marker set when a reasoning block consumed the whole budget.
 """
 
@@ -21,6 +22,7 @@ def _client(**overrides):
     client.temperature = None
     client.thinking = False
     client.thinking_budget = 0
+    client.reasoning_effort = None
     client.timeout = 30
     setattr(client, "api_key", "")
     client.max_retries = 0
@@ -72,6 +74,90 @@ def test_chat_template_kwargs_are_absent_unless_opted_in():
     assert "chat_template_kwargs" not in post.call_args.kwargs["json"]
 
 
+def test_call_time_thinking_off_reaches_the_llama_cpp_payload():
+    # No static model_config entry: the call-time enable_thinking=False must
+    # still reach the wire, otherwise "thinking off" is a lie (Kanban #928).
+    client = _client()
+    with patch("backend.llm_client.requests.post", return_value=_response(_openai_body())) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion(
+            [{"role": "user", "content": "ping"}], max_tokens=32, enable_thinking=False)
+
+    assert result["success"] is True, result
+    assert post.call_args.kwargs["json"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+def test_thinking_off_preserves_static_chat_template_keys():
+    client = _client(chat_template_kwargs={"custom_flag": True, "enable_thinking": True})
+    with patch("backend.llm_client.requests.post", return_value=_response(_openai_body())) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion(
+            [{"role": "user", "content": "ping"}], max_tokens=32, enable_thinking=False)
+
+    assert result["success"] is True, result
+    assert post.call_args.kwargs["json"]["chat_template_kwargs"] == {
+        "custom_flag": True, "enable_thinking": False}
+
+
+def test_thinking_on_keeps_omitting_chat_template_kwargs():
+    client = _client()
+    with patch("backend.llm_client.requests.post", return_value=_response(_openai_body())) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion(
+            [{"role": "user", "content": "ping"}], max_tokens=32, enable_thinking=True)
+
+    assert result["success"] is True, result
+    assert "chat_template_kwargs" not in post.call_args.kwargs["json"]
+
+
+def test_thinking_off_never_reaches_the_anthropic_protocol():
+    client = _client(api_format="anthropic",
+                     base_url="http://anthropic.example/v1",
+                     _model_api_key_override=True)
+    body = {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": "pong"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 5, "output_tokens": 1},
+    }
+    with patch("backend.llm_client.requests.post", return_value=_response(body)) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion(
+            [{"role": "user", "content": "ping"}], max_tokens=32, enable_thinking=False)
+
+    assert result["success"] is True, result
+    assert post.call_args.args[0].endswith("/v1/messages")
+    assert "chat_template_kwargs" not in post.call_args.kwargs["json"]
+
+
+def test_thinking_off_never_reaches_the_ollama_protocol():
+    client = _client(api_format="ollama", adapter_key="ollama.chat.v1",
+                     base_url="http://ollama.example:11434/api")
+    body = {"message": {"role": "assistant", "content": "pong"},
+            "done": True, "prompt_eval_count": 3, "eval_count": 1}
+    with patch("backend.llm_client.requests.post", return_value=_response(body)) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion(
+            [{"role": "user", "content": "ping"}], max_tokens=32, enable_thinking=False)
+
+    assert result["success"] is True, result
+    assert post.call_args.args[0].endswith("/api/chat")
+    assert "chat_template_kwargs" not in post.call_args.kwargs["json"]
+
+
+def test_supports_thinking_toggle_is_only_true_for_self_hosted_openai_servers():
+    assert _client().supports_thinking_toggle() is True   # llama.cpp
+    assert _client(provider="llamacpp").supports_thinking_toggle() is True
+    assert _client(provider="vllm").supports_thinking_toggle() is True
+    assert _client(provider="openai", provider_type="remote",
+                   base_url="https://api.openai.com/v1").supports_thinking_toggle() is False
+    assert _client(api_format="anthropic",
+                   base_url="http://anthropic.example/v1").supports_thinking_toggle() is False
+    assert _client(api_format="ollama", adapter_key="ollama.chat.v1",
+                   base_url="http://ollama.example:11434/api").supports_thinking_toggle() is False
+
+
 def test_chat_template_kwargs_never_reach_the_ollama_protocol():
     client = _client(api_format="ollama", adapter_key="ollama.chat.v1",
                      base_url="http://ollama.example:11434/v1",
@@ -98,3 +184,88 @@ def test_reasoning_only_completion_is_marked_answered_but_not_successful():
     assert result["success"] is False
     assert result["error_type"] == "generation_timeout"
     assert result["answered"] is True
+
+
+def test_reasoning_effort_is_forwarded_to_openai_payload():
+    client = _client(reasoning_effort="max")
+    with patch("backend.llm_client.requests.post", return_value=_response(_openai_body())) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion([{"role": "user", "content": "ping"}], max_tokens=32)
+
+    assert result["success"] is True, result
+    assert post.call_args.kwargs["json"]["reasoning_effort"] == "max"
+
+
+def test_reasoning_effort_is_absent_when_unset():
+    client = _client()
+    with patch("backend.llm_client.requests.post", return_value=_response(_openai_body())) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion([{"role": "user", "content": "ping"}], max_tokens=32)
+
+    assert result["success"] is True, result
+    assert "reasoning_effort" not in post.call_args.kwargs["json"]
+
+
+def test_blank_reasoning_effort_is_treated_as_unset():
+    # Settings > Models sends "" for "Provider default"; it must not reach the
+    # provider as an empty string.
+    client = _client(reasoning_effort="")
+    with patch("backend.llm_client.requests.post", return_value=_response(_openai_body())) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion([{"role": "user", "content": "ping"}], max_tokens=32)
+
+    assert result["success"] is True, result
+    assert "reasoning_effort" not in post.call_args.kwargs["json"]
+
+
+def test_reasoning_effort_never_reaches_the_anthropic_protocol():
+    client = _client(api_format="anthropic",
+                     base_url="http://anthropic.example/v1",
+                     reasoning_effort="max",
+                     _model_api_key_override=True)
+    body = {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": "pong"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 5, "output_tokens": 1},
+    }
+    with patch("backend.llm_client.requests.post", return_value=_response(body)) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion([{"role": "user", "content": "ping"}], max_tokens=32)
+
+    assert result["success"] is True, result
+    assert post.call_args.args[0].endswith("/v1/messages")
+    assert "reasoning_effort" not in post.call_args.kwargs["json"]
+
+
+def test_reasoning_effort_never_reaches_the_ollama_protocol():
+    client = _client(api_format="ollama",
+                     adapter_key="ollama.chat.v1",
+                     base_url="http://ollama.example:11434/api",
+                     reasoning_effort="max")
+    body = {"message": {"role": "assistant", "content": "pong"},
+            "done": True, "prompt_eval_count": 3, "eval_count": 1}
+    with patch("backend.llm_client.requests.post", return_value=_response(body)) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion([{"role": "user", "content": "ping"}], max_tokens=32)
+
+    assert result["success"] is True, result
+    assert post.call_args.args[0].endswith("/api/chat")
+    assert "reasoning_effort" not in post.call_args.kwargs["json"]
+
+
+def _read_timeout_used(**overrides):
+    client = _client(**overrides)
+    with patch("backend.llm_client.requests.post", return_value=_response(_openai_body())) as post, \
+         patch("backend.llm_client.log_api_call"):
+        client.chat_completion([{"role": "user", "content": "ping"}])
+    return post.call_args.kwargs["timeout"]
+
+
+def test_read_timeout_defaults_when_model_has_none():
+    assert _read_timeout_used(timeout=None) == (10, 900)
+
+
+def test_explicit_model_timeout_wins():
+    assert _read_timeout_used(timeout=30) == (10, 30)

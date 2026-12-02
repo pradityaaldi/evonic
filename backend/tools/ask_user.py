@@ -54,6 +54,10 @@ def _unavailable_reason(agent: dict) -> str | None:
         if channel.get('type') not in _SUPPORTED_CHANNEL_TYPES:
             return 'this conversation is on a channel that cannot show interactive questions'
     user_id = str(agent.get('user_id') or '')
+    # Temporary: `evonic chat` sessions (cli_<os-user>) cannot render the question
+    # card yet, so a question would block the turn forever.
+    if user_id.startswith('cli_'):
+        return 'the terminal chat cannot show interactive questions yet'
     if user_id.startswith(_NO_HUMAN_USERS) or agent.get('from_agent_id'):
         return 'this turn was not started by a human user'
     if not agent.get('session_id'):
@@ -83,6 +87,22 @@ def _peek_chat_reply(session_id: str) -> str | None:
 def execute(agent: dict, args: dict) -> Any:
     if not _enabled_for(agent):
         return {'error': "Ask User Question is disabled for this agent. Enable it in the agent's settings."}
+
+    # A plugin may suppress this tool while the agent runs unattended (the kanban
+    # plugin does so while autopilot works a task). build_tools() already hides it,
+    # but a tool list built before that condition became true — or one reused from
+    # prefetch — can still reach us, so refuse before registering a question that
+    # nothing would answer.
+    from backend.plugin_manager import suppressed_tool_reason
+
+    suppressed = suppressed_tool_reason(agent.get('_db_agent_id') or agent.get('id') or '', 'ask_user')
+    if suppressed:
+        return {
+            'status': 'unavailable',
+            'error': f'Interactive questions are unavailable: {suppressed}. '
+                     'Decide using your best judgement and continue the task; '
+                     'do not call ask_user again in this conversation.',
+        }
 
     from backend.ask_user_store import browser_notice, build_result, normalize_questions, question_registry
 

@@ -2,6 +2,7 @@
 {% from 'partials/toggle.html' import toggle_widget %}
 
 {% block content %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/ask-user.css') }}?v=3">
 <style>
 footer { display: none; }
 /* Dark mode */
@@ -702,7 +703,7 @@ html.dark #chat-room { border-color: var(--color-gray-700, #364153); background:
                         <textarea id="reply-input" placeholder="Type a reply as the bot..." rows="1"
                                   onkeydown="chatInputKeydown(event)" oninput="replyInputChanged(this)"></textarea>
                         <div class="chat-composer-bar">
-                            <input type="file" id="file-input" class="hidden" accept="image/*,.pdf,.txt,.md,.log,.json,.jsonl,.ndjson,.yaml,.yml,.xml,.csv,.tsv,.py,.js,.ts,.tsx,.jsx,.java,.go,.rs,.c,.cpp,.h,.rb,.php,.html,.css,.sql,.sh,.toml,.ini,.zip,.gz,.tgz,.bz2,.tbz2,.tar,.rar,.docx,.xlsx,.pptx,.odt,.ods,.odp,.rtf,.epub" onchange="onFileSelected(this)">
+                            <input type="file" id="file-input" class="hidden" accept="image/*,.pdf,.txt,.md,.log,.json,.jsonl,.ndjson,.yaml,.yml,.xml,.csv,.tsv,.py,.js,.ts,.tsx,.jsx,.java,.go,.rs,.c,.cpp,.h,.rb,.php,.html,.css,.sql,.sh,.toml,.ini,.zip,.gz,.tgz,.bz2,.tbz2,.tar,.rar,.docx,.xlsx,.pptx,.odt,.ods,.odp,.rtf,.epub,.patch,.diff" onchange="onFileSelected(this)">
                             <button type="button" id="attach-btn" onclick="document.getElementById('file-input').click()" class="hidden chat-icon-btn" title="Attach file" aria-label="Attach file"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
                             <button type="button" id="reply-btn" onclick="doSendReply()" title="Send" aria-label="Send" class="chat-send-pill"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg></button>
                         </div>
@@ -901,9 +902,9 @@ html.dark #chat-room { border-color: var(--color-gray-700, #364153); background:
     </div>
 </div>
 
-<script src="{{ url_for('static', filename='js/chat-ui.js') }}?v=78"></script>
-<script src="{{ url_for('static', filename='js/ai-logos.js') }}?v=1"></script>
-<script src="{{ url_for('static', filename='js/agent-state.js') }}?v=14"></script>
+<script src="{{ url_for('static', filename='js/chat-ui.js') }}?v=84"></script>
+<script src="{{ url_for('static', filename='js/agent-state.js') }}?v=15"></script>
+<script src="{{ url_for('static', filename='js/ask-user.js') }}?v=5"></script>
 <script>
 let allSessions = [];
 let currentSessionId = null;
@@ -913,7 +914,6 @@ let sidebarPollTimer = null;
 let _selectGeneration = 0;  // incremented on every selectSession call; guards stale async renders
 let _sseThinkingId = null;  // active thinking bubble from SSE
 let _sessionTurn = { phase: 'idle', lastSeq: 0, terminalSeq: 0 };
-let _pendingIntermediateResponse = null;  // queued intermediate response, shown when next thinking event starts
 const _seenRealtimeMessages = new Set();
 const _optimisticMessages = new Map();
 // client_message_id -> last bubble rendered for it. /goal yields a second
@@ -975,6 +975,7 @@ function _beginSessionTurn(startTs = null, anchor = null) {
 
 function _completeSessionTurn(seq = 0, thinkingDuration = null) {
     if (_sessionTurn.phase === 'complete') return false;
+    chatUI.forgetIntermediate?.();
     _sessionTurn.phase = 'complete';
     _sessionTurn.terminalSeq = Math.max(_sessionTurn.terminalSeq, seq || 0, _sessionTurn.lastSeq);
     showStopBtn(false);
@@ -1004,20 +1005,19 @@ function dispatchSessionEvent(evtName, data, sessionId) {
     } else if (evtName === 'turn_queued') {
         _beginSessionTurn(data.timestamp || null);
     } else if (evtName === 'turn_begin') {
+        // A new turn invalidates the intermediate text remembered for ask_user.
+        chatUI.forgetIntermediate?.();
         _beginSessionTurn(data.ts || null);
     } else if (evtName === 'thinking') {
         _beginSessionTurn();
-        // Clear any pending intermediate response — it was already shown inside the bubble
-        // via a response_chunk timeline entry. We no longer split the bubble.
-        if (_pendingIntermediateResponse !== null) {
-            _pendingIntermediateResponse = null;
-        }
         if (!_sseThinkingId) {
             _sseThinkingId = chatUI.showThinkingIndicator();
         }
         chatUI.appendTimelineEntry(_sseThinkingId, {type: 'thinking', content: data.content});
     } else if (evtName === 'tool_call_started') {
         _beginSessionTurn();
+        // The question card refers to what the agent wrote just before it: surface that text.
+        if (data.tool === 'ask_user') _sseThinkingId = chatUI.revealIntermediate?.(_sseThinkingId) || _sseThinkingId;
         chatUI.appendTimelineEntry(_sseThinkingId, {type: 'tool_call', tool: data.tool, args: data.args, param_types: data.param_types || {}});
     } else if (evtName === 'tool_executed') {
         _beginSessionTurn();
@@ -1037,9 +1037,18 @@ function dispatchSessionEvent(evtName, data, sessionId) {
         document.dispatchEvent(new CustomEvent('evonic:agent-state-changed', {detail: data}));
     } else if (evtName === 'response_chunk') {
         if (data.content && !data.is_final) {
-            // Intermediate response: post it in the chat and continue in a fresh thinking bubble.
             _beginSessionTurn();
-            _sseThinkingId = chatUI.splitForIntermediate(_sseThinkingId, data.content, data.timestamp);
+            if (data.send_as_message) {
+                // The agent forwards intermediate responses: post it in the chat and
+                // continue in a fresh thinking bubble.
+                _sseThinkingId = chatUI.splitForIntermediate(_sseThinkingId, data.content, data.timestamp);
+                chatUI.forgetIntermediate?.();
+            } else {
+                // Otherwise it stays in the reasoning trail, remembered so an ask_user
+                // card can surface it.
+                chatUI.appendTimelineEntry(_sseThinkingId, {type: 'response', content: data.content, is_final: false});
+                chatUI.rememberIntermediate?.(data.content, data.timestamp);
+            }
         } else if (data.content && _sseThinkingId) {
             chatUI.appendTimelineEntry(_sseThinkingId, {type: 'response', content: data.content});
         }
@@ -1131,6 +1140,8 @@ function renderEntries(entries) {
     for (const entry of entries) {
         const type = entry.type;
         entryCount++;
+        // A turn boundary invalidates the intermediate text remembered for ask_user.
+        if (type === 'user' || type === 'final' || type === 'turn_end') chatUI.forgetIntermediate?.();
         if (type === 'user') {
             // Skip if this exact message was already optimistically rendered by sendReply
             if (_pendingReplyText !== null && entry.content === _pendingReplyText) {
@@ -1151,6 +1162,8 @@ function renderEntries(entries) {
             if (!thinkingId) thinkingId = chatUI.showThinkingIndicator();
             chatUI.appendTimelineEntry(thinkingId, {type: 'thinking', content: entry.content});
         } else if (type === 'tool_call') {
+            // The question card refers to what the agent wrote just before it: surface that text.
+            if (entry.function === 'ask_user') thinkingId = chatUI.revealIntermediate?.(thinkingId) || thinkingId;
             if (!thinkingId) thinkingId = chatUI.showThinkingIndicator();
             chatUI.appendTimelineEntry(thinkingId, {type: 'tool_call', tool: entry.function, args: entry.params || {}, param_types: {}});
         } else if (type === 'tool_output') {
@@ -1165,8 +1178,17 @@ function renderEntries(entries) {
                 chatUI.appendMessage('system', '', {metadata: {workplace_switch: result.workplace_switch}, timestamp: entry.ts});
             }
         } else if (type === 'intermediate') {
-            if (!thinkingId) thinkingId = chatUI.showThinkingIndicator();
-            chatUI.appendTimelineEntry(thinkingId, {type: 'response', content: entry.content});
+            // Text the agent wrote before a tool call: it lives in the reasoning trail,
+            // and is remembered so an ask_user card below can surface it.
+            const ts = entry.ts ? new Date(entry.ts).toISOString() : null;
+            if (entry.metadata && entry.metadata.send_intermediate_responses) {
+                thinkingId = chatUI.splitForIntermediate(thinkingId, entry.content || '', ts);
+                chatUI.forgetIntermediate?.();
+            } else if (entry.content) {
+                if (!thinkingId) thinkingId = chatUI.showThinkingIndicator();
+                chatUI.appendTimelineEntry(thinkingId, {type: 'response', content: entry.content, is_final: false});
+                chatUI.rememberIntermediate?.(entry.content, ts);
+            }
         } else if (type === 'final') {
             const meta = entry.metadata || {};
             console.log('[renderEntries] FINAL entry #%d thinkingId=%s content_len=%d content_preview=%s _pendingReplyText=%s',
@@ -1245,6 +1267,9 @@ function renderInterleavedHistory(msg) {
     for (const g of groups) {
         const thinkId = chatUI.showThinkingIndicator();
         for (const entry of g) {
+            // 'response' entries are intermediate agent text: they are posted as their own
+            // message below, not as a reasoning-trail row.
+            if (entry.type === 'response') continue;
             chatUI.appendTimelineEntry(thinkId, entry);
         }
         chatUI.finalizeThinkingBubble(thinkId);
@@ -1384,7 +1409,6 @@ async function selectSession(sessionId, opts = {}) {
     currentAgentId = null;
     _sseThinkingId = null;
     _sessionTurn = { phase: 'idle', lastSeq: 0, terminalSeq: 0 };
-    _pendingIntermediateResponse = null;
     _pendingSlashResponse = null;
     _pendingReplyText = null;
     _pendingFileUpload = false;
@@ -1633,15 +1657,6 @@ function connectSessionStream(sessionId, afterSeq = 0) {
             return;
         }
 
-        // Flush any pending intermediate response before closing
-        if (_pendingIntermediateResponse !== null) {
-            if (_sseThinkingId) {
-                chatUI.finalizeThinkingBubble(_sseThinkingId);
-                _sseThinkingId = null;
-            }
-            chatUI.appendMessage('assistant', _pendingIntermediateResponse);
-            _pendingIntermediateResponse = null;
-        }
         if (_sseThinkingId) {
             chatUI.finalizeThinkingBubble(_sseThinkingId);
             _sseThinkingId = null;
@@ -3378,7 +3393,7 @@ function openPlanModal(planFile) {
                 content.innerHTML = '<div class="flex items-center justify-center py-12 text-gray-400"><span class="text-sm">\u26A0\uFE0F Plan file is empty.</span></div>';
                 return;
             }
-            content.innerHTML = '<div class="recap-prose">' + marked.parse(data.content) + '</div>';
+            content.innerHTML = '<div class="recap-prose">' + sanitize(marked.parse(data.content)) + '</div>';
             ui.addCopyButtons(content);
         })
         .catch(function(err) {
@@ -3450,7 +3465,7 @@ function savePlanFile() {
             // Re-render preview
             var content = document.getElementById('plan-modal-content');
             if (newContent) {
-                content.innerHTML = '<div class="recap-prose">' + marked.parse(newContent) + '</div>';
+                content.innerHTML = '<div class="recap-prose">' + sanitize(marked.parse(newContent)) + '</div>';
                 ui.addCopyButtons(content);
             } else {
                 content.innerHTML = '<div class="flex items-center justify-center py-12 text-gray-400"><span class="text-sm">\u26A0\uFE0F Plan file is empty.</span></div>';

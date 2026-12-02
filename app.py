@@ -20,6 +20,11 @@ for _name in (os.environ.get("EVONIC_LOG_QUIET", "").split(",") + ["httpx", "tel
         logging.getLogger(_name).setLevel(logging.ERROR)
 _log = logging.getLogger(__name__)
 
+# Stack dumps without ptrace: `kill -USR1 <pid>` writes every thread's Python
+# stack to stderr (the PM2 error log) and keeps the server running.
+from backend.diagnostics import install_signal_handler
+install_signal_handler()
+
 # Raise the soft open-file limit. macOS shells default to 256, but every agent
 # whose chat.db has been touched keeps a persistent WAL connection (2-3 FDs),
 # so a busy instance exhausts 256 and fails with "Too many open files".
@@ -133,20 +138,30 @@ logging.getLogger('werkzeug').setLevel(logging.ERROR)
 
 app = Flask(__name__)
 
-# Add plugin template directories to Jinja loader
-from jinja2 import ChoiceLoader, FileSystemLoader
+# Plugin template directories are looked up on every render, not once at startup, so a plugin that is
+# uploaded or updated while the server runs can serve its templates without a restart.
+from jinja2 import ChoiceLoader, BaseLoader, FileSystemLoader, TemplateNotFound
 from backend.plugin_lifecycle import PLUGINS_DIR
 from pathlib import Path
-_plugin_template_dirs = []
-if Path(PLUGINS_DIR).exists():
-    for plugin_dir in Path(PLUGINS_DIR).iterdir():
-        tpl_dir = plugin_dir / 'templates'
-        if tpl_dir.exists():
-            _plugin_template_dirs.append(str(tpl_dir))
-app.jinja_loader = ChoiceLoader([
-    app.jinja_loader,
-    FileSystemLoader(_plugin_template_dirs)
-])
+
+
+class PluginTemplateLoader(BaseLoader):
+    def _loaders(self):
+        root = Path(PLUGINS_DIR)
+        if not root.is_dir():
+            return []
+        return [FileSystemLoader(str(d / 'templates')) for d in sorted(root.iterdir()) if (d / 'templates').is_dir()]
+
+    def get_source(self, environment, template):
+        for loader in self._loaders():
+            try:
+                return loader.get_source(environment, template)
+            except TemplateNotFound:
+                continue
+        raise TemplateNotFound(template)
+
+
+app.jinja_loader = ChoiceLoader([app.jinja_loader, PluginTemplateLoader()])
 sock = Sock(app)
 app.secret_key = config.SECRET_KEY
 
@@ -757,7 +772,7 @@ def _close_db_connection(exc):
 def _csrf_exempt(path):
     """Return True if the path should skip CSRF validation."""
     if path in ('/login', '/logout', '/two-factor', '/setup',
-                '/api/health', '/api/connector/pair',
+                '/api/health', '/api/connector/pair', '/api/connector/join',
                 '/api/internal/skills/muktamar-agent/verify-token',
                 '/api/setup', '/api/setup/test-connection', '/api/setup/docker-status'):
         return True
@@ -769,12 +784,27 @@ def _csrf_exempt(path):
     return False
 
 
+_CLI_TOKEN_PATHS = re.compile(
+    r'^/api/(agents/[^/]+/chat(/(session|approve))?|realtime/stream|sessions/[^/]+/stop)$'
+)
+
+
+def _cli_token_ok():
+    """True when the request carries the local CLI Bearer token on an allowed path."""
+    header = request.headers.get('Authorization', '')
+    if not header.startswith('Bearer ') or not _CLI_TOKEN_PATHS.match(request.path):
+        return False
+    return secrets.compare_digest(header[7:].strip(), config.cli_api_token())
+
+
 @app.before_request
 def csrf_protect():
     """Double-submit cookie CSRF protection for all state-changing requests."""
     if request.method in ('GET', 'HEAD', 'OPTIONS'):
         return None
     if _csrf_exempt(request.path):
+        return None
+    if _cli_token_ok():
         return None
     if app.testing or os.environ.get('PYTEST_CURRENT_TEST'):
         return None
@@ -841,6 +871,8 @@ def enforce_auth():
         return None  # Baileys sidecar calls this from localhost
     if request.path == '/api/connector/pair':
         return None  # Evonet pairing is unauthenticated (uses pairing code)
+    if request.path == '/api/connector/join':
+        return None  # Evonet join is unauthenticated (uses the global join token)
     if request.path.endswith('/download-binary') and request.path.startswith('/api/workplaces/'):
         return None  # Evonet binary download is unauthenticated (uses embedded connector_token)
     if request.path == '/ws/connector':
@@ -872,7 +904,7 @@ def enforce_auth():
         return redirect('/setup')
 
     # --- Normal auth enforcement (super agent exists) ---
-    if session.get('authenticated'):
+    if session.get('authenticated') or _cli_token_ok():
         return None
     # Allow public history access if enabled (read-only routes only)
     if db.get_setting('public_history', '0') == '1':
@@ -910,11 +942,13 @@ if __name__ == '__main__':
             "FORCE_INSECURE_COOKIES=1: session and CSRF cookies are sent without "
             "the Secure flag. Do not expose this instance to untrusted networks."
         )
-    if not config.ADMIN_PASSWORD_HASH:
-        _log.warning(
-            "ADMIN_PASSWORD_HASH is empty — web login will fail until a password is "
-            "set (run `evonic pass`, then restart)."
-        )
+    if not config.ADMIN_PASSWORD_HASH and db.has_super_agent():
+        from backend.setup import ensure_admin_password, initial_admin_password_path
+        if ensure_admin_password():
+            _log.warning(
+                "No admin password was set, so one was generated. Read it from %s "
+                "and change it with `evonic pass`.", initial_admin_password_path()
+            )
 
     app.run(
         host=config.HOST,

@@ -118,7 +118,7 @@ def test_purge_removes_only_old_oneshot_sessions_of_that_sender(tmp_path):
 
 
 def test_ordinary_agent_to_agent_sessions_are_not_oneshot():
-    assert not agent_oneshot.is_oneshot_external_id('__agent__aisyah')
+    assert not agent_oneshot.is_oneshot_external_id('__agent__agent_a')
     assert not agent_oneshot.is_oneshot_external_id('web_user') and not agent_oneshot.is_oneshot_external_id(None)
 
 
@@ -161,7 +161,7 @@ def test_one_shot_sessions_are_not_turned_into_knowledge():
 
         def get_session_with_details(self, session_id):
             return {'oneshot': {'external_user_id': '__agent__oneshot__verifier_ab12'},
-                    'a2a': {'external_user_id': '__agent__aisyah'}}[session_id]
+                    'a2a': {'external_user_id': '__agent__agent_a'}}[session_id]
 
     def run(session_id):
         with patch('models.db.db', Db()), patch.object(mm, 'process_knowledge', lambda *a, **k: calls.append(session_id)), \
@@ -205,6 +205,20 @@ def test_flags_keep_a_session_out_of_memory_and_let_it_expire(tmp_path):
         assert es.purge_expired() == 0 and fake.deleted == []
         assert es.purge_expired(now=_t.time() + 7200) == 1 and fake.deleted == ['s-brief']
         assert 's-brief' not in fake.rows and 's-private' in fake.rows        # the private one is kept until something removes it
+
+
+def test_a_session_that_is_not_remembered_is_not_summarized_either():
+    import inspect
+    from backend import ephemeral_sessions as es
+    from backend.agent_runtime import runtime as rt
+    with patch.object(es, 'is_memory_blocked', lambda sid: sid == 's-flagged'):
+        assert rt._session_memory_blocked('s-flagged') is True
+        assert rt._session_memory_blocked('s-normal') is False and rt._session_memory_blocked(None) is False
+    # the turn that ends a conversation starts the summary only for a session that may be remembered
+    source = inspect.getsource(rt.AgentRuntime)
+    start = source.index('Trigger background summarization via shared executor')
+    window = source[start:start + 900]
+    assert 'not _session_memory_blocked(ctx.session_id)' in window and '_sum.maybe_summarize' in window
 
 
 def test_notify_agent_flags_the_session_and_marks_the_message():
@@ -303,3 +317,24 @@ def test_ask_passes_the_override_on_to_the_new_session():
         assert agent_oneshot.ask('assistant', 'q', override_model_id='m-fast', timeout=5)['success']
         assert agent_oneshot.ask('assistant', 'q', timeout=5)['success']
     assert seen[0]['override_model_id'] == 'm-fast' and seen[1]['override_model_id'] is None
+
+
+def test_the_override_carries_its_fallbacks_cleaned():
+    written = _notify_with_override({'id': 'm-fast', 'enabled': 1}, ephemeral=True, override_model_id='m-fast',
+                                    override_fallback_model_ids=['m-b', '', 'm-fast', 'm-b', ' m-c ', 'm-d', 'm-e', 'm-f', 'm-g'])
+    assert written[0][1]['model_override_fallback_ids'] == ['m-b', 'm-c', 'm-d', 'm-e', 'm-f']
+
+
+def test_fallbacks_are_never_stored_without_an_applied_override():
+    model = {'id': 'm-fast', 'enabled': 1}
+    assert _notify_with_override(model, session_id='web-1', trigger_llm=False, ephemeral=True,
+                                 override_model_id='m-fast', override_fallback_model_ids=['m-b']) == []
+    assert _notify_with_override(None, ephemeral=True, override_model_id='m-gone', override_fallback_model_ids=['m-b']) == []
+
+
+def test_ask_passes_the_override_fallbacks_on():
+    notify, seen = _answer_later('{"a": 1}')
+    with patch.object(agent_oneshot, 'db', FakeDb()), patch('backend.agent_runtime.notifier.notify_agent', notify):
+        assert agent_oneshot.ask('assistant', 'q', override_model_id='m-fast',
+                                 override_fallback_model_ids=['m-b'], timeout=5)['success']
+    assert seen[0]['override_fallback_model_ids'] == ['m-b']

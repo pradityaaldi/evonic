@@ -52,6 +52,93 @@ window.settingsModels = {
         await this.load();
     },
 
+    // Footer tool on the left: "Config from file" when adding a model, "Export" when editing one
+    _showFromFile(adding) {
+        const fromFile = document.getElementById("model-from-file-btn");
+        const exportBtn = document.getElementById("model-export-btn");
+        if (fromFile) fromFile.style.display = adding ? "" : "none";
+        if (exportBtn) exportBtn.style.display = adding ? "none" : "";
+    },
+
+    // The model being edited and its provider as a JSON file; credentials are never part of it
+    exportModel() {
+        const id = document.getElementById("model-id").value;
+        if (id) window.location.href = "/api/models/export?id=" + encodeURIComponent(id);
+    },
+
+    // Pick a file exported by another instance: check it, show what will happen, then import
+    async importFile(input) {
+        const file = input.files && input.files[0];
+        input.value = "";   // so the same file can be picked again
+        if (!file) return;
+        const notify = (message, type) => { if (window.toast) toast.show(message, type); };
+
+        let data;
+        try {
+            data = JSON.parse(await file.text());
+        } catch (error) {
+            notify("That file is not valid JSON", "error");
+            return;
+        }
+        try {
+            const plan = await apiPost("/api/models/import", { data, dry_run: true });
+            if (!plan.success) {
+                notify("Import failed: " + (plan.error || "unknown error"), "error");
+                return;
+            }
+            const count = plan.models.create.length;
+            const ok = await showConfirm({
+                title: "Import models",
+                message: this._importSummary(plan),
+                confirmText: count ? `Import ${count} model${count !== 1 ? "s" : ""}` : "OK",
+                cancelText: count ? "Cancel" : "Close",
+                danger: false,
+            });
+            if (!ok || !count) return;
+
+            const result = await apiPost("/api/models/import", { data });
+            if (!result.success) {
+                notify("Import failed: " + (result.error || "unknown error"), "error");
+                return;
+            }
+            const made = result.models.create.length;
+            const failed = result.models.errors.length;
+            let message = `Imported ${made} model${made !== 1 ? "s" : ""}`;
+            if (result.needs_credentials.length) message += `. Add API keys for: ${result.needs_credentials.join(", ")}`;
+            if (failed) message += `. ${failed} could not be imported`;
+            notify(message, failed ? "error" : "success");
+            closeModal("model-modal");   // the file replaced filling in the form by hand
+            await this.reload();
+        } catch (error) {
+            notify("Import failed: " + error.message, "error");
+        }
+    },
+
+    _importSummary(plan) {
+        const lines = [];
+        const list = (items, label, max) => {
+            const shown = items.slice(0, max).map((x) => "• " + label(x));
+            if (items.length > max) shown.push(`… and ${items.length - max} more`);
+            return shown;
+        };
+        const create = plan.models.create;
+        if (create.length) {
+            lines.push(`Add ${create.length} model${create.length !== 1 ? "s" : ""}:`, ...list(create, (m) => m.name, 8));
+        } else {
+            lines.push("Nothing new to import.");
+        }
+        if (plan.providers.create.length) {
+            lines.push("", `New providers (created without an API key): ${plan.providers.create.join(", ")}`);
+        }
+        if (plan.models.skipped.length) {
+            lines.push("", `${plan.models.skipped.length} already here and left unchanged.`);
+        }
+        if (plan.models.errors.length) {
+            lines.push("", `${plan.models.errors.length} can't be imported:`, ...list(plan.models.errors, (e) => `${e.id}: ${e.error}`, 5));
+        }
+        return lines.join("\n");
+    },
+
     _populateProviderSelect() {
         const sel = document.getElementById("model-provider");
         if (!sel) return;
@@ -140,7 +227,8 @@ window.settingsModels = {
         return String(n);
     },
 
-    // Claude CLI models use an effort level (mirrors backend resolve_effort); others show their token budget.
+    // Claude CLI models use an effort level (mirrors backend resolve_effort); OpenAI-format models
+    // may declare reasoning_effort; everything else shows its token budget.
     _thinkLabel(model) {
         const budget = Number(model.thinking_budget) || 0;
         if (model.api_format === "claude_cli") {
@@ -148,6 +236,7 @@ window.settingsModels = {
                 : budget <= 24576 ? "high" : budget <= 65536 ? "xhigh" : "max";
             return "Thinking · " + lvl;
         }
+        if (model.reasoning_effort) return "Thinking · " + model.reasoning_effort;
         return budget > 0 ? "Thinking · " + this._fmtTokens(budget) : "Thinking";
     },
 
@@ -252,7 +341,7 @@ window.settingsModels = {
                         <button type="button" class="mcd-copy" aria-label="Copy registry id" data-id="${e(id)}" onclick="settingsModels.copyId(this)">${I.copy}</button></div>` : ""}
                 </div>
                 <div class="mcd-acts">
-                    ${decision ? "" : `<button type="button" class="mcd-ib mcd-test" aria-label="Ping ${e(name)}" title="Ping: send a short prompt to check this model answers" onclick="settingsModels.pingModel('${id}', this)">${I.bolt}</button>`}
+                    ${decision ? `<button type="button" class="mcd-ib mcd-test" aria-label="Test ${e(name)}" title="Test the connection source of this decision model" onclick="settingsModels.testDecision('${id}', this)">${I.bolt}</button>` : `<button type="button" class="mcd-ib mcd-test" aria-label="Ping ${e(name)}" title="Ping: send a short prompt to check this model answers" onclick="settingsModels.pingModel('${id}', this)">${I.bolt}</button>`}
                     <div class="mcd-menuwrap">
                         <button type="button" class="mcd-ib" aria-label="More actions" aria-haspopup="menu" aria-expanded="false" onclick="settingsModels.toggleMenu(event, this)">${I.dots}</button>
                         <div class="mcd-menu" role="menu">
@@ -317,6 +406,58 @@ window.settingsModels = {
             btn.classList.remove("is-busy");
             btn.disabled = false;
         }
+    },
+
+    // Decision models answer structured profiles only: probe the model itself so the
+    // request exercises its real wire contract instead of a discovery route it lacks.
+    async testDecision(modelId, btn) {
+        const model = this.models.find((m) => m.id === modelId);
+        if (!model || btn.classList.contains("is-busy")) return;
+        btn.classList.add("is-busy");
+        btn.disabled = true;
+        try {
+            const result = await apiPost(
+                "/api/models/" + encodeURIComponent(modelId) + "/test",
+                {},
+            );
+            if (result.success) {
+                if (result.probe) console.debug("[decision-probe]", result.probe);
+                if (window.toast) toast.success(this._probeToastMessage(result, "Connection successful"), 4000);
+            } else {
+                if (window.toast) toast.error("Failed: " + (result.error || "Unknown error"), 6000);
+            }
+        } catch (error) {
+            if (window.toast) toast.error("Connection error: " + error.message, 5000);
+        } finally {
+            btn.classList.remove("is-busy");
+            btn.disabled = false;
+        }
+    },
+
+    // Toast copy stays user-facing: no endpoint URL, contract, or probe field values.
+    // Full probe detail is rendered inside the connection-test modal via _renderProbe().
+    _probeToastMessage(result, fallback) {
+        const probe = (result && result.probe) || null;
+        const rawLatency =
+            probe && probe.latency_ms != null
+                ? probe.latency_ms
+                : result && result.latency_ms != null
+                  ? result.latency_ms
+                  : null;
+        const latency = rawLatency != null && isFinite(Number(rawLatency)) ? Math.round(Number(rawLatency)) : null;
+        const base = (fallback || "Connection successful").trim();
+        return latency != null ? base + " \u00b7 " + latency + " ms" : base;
+    },
+
+    testDecisionForm(btn) {
+        const provider = document.getElementById("model-provider").value;
+        if (!provider) {
+            if (window.toast) toast.error("Select a provider first", 3000);
+            return;
+        }
+        btn.disabled = true;
+        this.testProvider(provider, document.getElementById("model-base-url").value.trim())
+            .finally(() => { btn.disabled = false; });
     },
 
     // ---- popup menus / small helpers ----
@@ -481,17 +622,18 @@ window.settingsModels = {
         }
     },
 
-    async testProvider(providerId) {
+    async testProvider(providerId, baseUrl) {
         if (window.toast) toast.show("Testing provider connection…", "info", 2000);
         try {
             const result = await apiPost(
                 "/api/providers/" + encodeURIComponent(providerId) + "/test",
-                {},
+                baseUrl ? { base_url: baseUrl } : {},
             );
             if (result.success) {
-                if (window.toast) toast.success(result.message || "Connected!", 3000);
+                if (result.probe) console.debug("[provider-probe]", result.probe);
+                if (window.toast) toast.success(this._probeToastMessage(result, "Connection successful"), 4000);
             } else {
-                if (window.toast) toast.error("Failed: " + (result.error || "Unknown error"), 5000);
+                if (window.toast) toast.error("Failed: " + (result.error || "Unknown error"), 6000);
             }
         } catch (error) {
             if (window.toast) toast.error("Connection error: " + error.message, 5000);
@@ -595,8 +737,10 @@ window.settingsModels = {
 
     showAddModelModal() {
         document.getElementById("modal-title").textContent = "Add Model";
+        this._showFromFile(true);
         document.getElementById("model-form").reset();
         document.getElementById("model-id").value = "";
+        document.getElementById("model-reasoning-effort").value = "";
         this._setRegistryId("");
         this._populateProviderSelect();
         this.toggleFields();
@@ -608,8 +752,10 @@ window.settingsModels = {
         if (!prov) return;
 
         document.getElementById("modal-title").textContent = "Add Model — " + (prov.name || providerId);
+        this._showFromFile(true);
         document.getElementById("model-form").reset();
         document.getElementById("model-id").value = "";
+        document.getElementById("model-reasoning-effort").value = "";
         this._setRegistryId("");
         this._populateProviderSelect();
         document.getElementById("model-provider").value = providerId;
@@ -626,6 +772,7 @@ window.settingsModels = {
         if (!model) return;
 
         document.getElementById("modal-title").textContent = "Edit Model";
+        this._showFromFile(false);
         document.getElementById("model-id").value = model.id;
         this._setRegistryId(model.id);
         document.getElementById("model-name").value = model.name || "";
@@ -645,6 +792,8 @@ window.settingsModels = {
         document.getElementById("model-thinking").checked = !!model.thinking;
         document.getElementById("model-thinking-budget").value =
             model.thinking_budget || 0;
+        document.getElementById("model-reasoning-effort").value =
+            model.reasoning_effort || "";
         document.getElementById("model-enabled").checked = !!model.enabled;
         document.getElementById("model-is-default").checked = !!model.is_default;
         document.getElementById("model-vision-supported").checked =
@@ -667,6 +816,9 @@ window.settingsModels = {
         const decision = document.getElementById("model-type").value === "decision";
         document.querySelectorAll("#model-form [data-llm-only]").forEach((el) => {
             el.classList.toggle("hidden", decision);
+        });
+        document.querySelectorAll("#model-form [data-decision-only]").forEach((el) => {
+            el.classList.toggle("hidden", !decision);
         });
     },
 
@@ -695,6 +847,8 @@ window.settingsModels = {
             thinking: document.getElementById("model-thinking").checked ? 1 : 0,
             thinking_budget:
                 parseInt(document.getElementById("model-thinking-budget").value) || 0,
+            reasoning_effort:
+                document.getElementById("model-reasoning-effort").value || null,
             enabled: document.getElementById("model-enabled").checked ? 1 : 0,
             is_default: document.getElementById("model-is-default").checked ? 1 : 0,
             vision_supported: document.getElementById("model-vision-supported").checked
@@ -788,6 +942,40 @@ window.settingsModels = {
 
     /* ---- Connection test ---- */
 
+    _renderProbe(probe) {
+        const answers = Array.isArray(probe.answers) ? probe.answers : [];
+        let html =
+            '<div class="mt-2 text-green-700 dark:text-green-400 text-sm">' +
+            "<strong>Contract:</strong> " +
+            this._escapeHtml(probe.contract || "decision") +
+            " \u00b7 <strong>Model:</strong> " +
+            this._escapeHtml(probe.model || "-") +
+            " \u00b7 <strong>Latency:</strong> " +
+            (probe.latency_ms != null ? Number(probe.latency_ms) + " ms" : "-") +
+            "</div>";
+        if (answers.length > 0) {
+            html +=
+                '<ul class="mt-2 text-green-700 dark:text-green-400 text-sm list-disc pl-5">';
+            answers.forEach((answer) => {
+                const value =
+                    answer.value === true ? "yes" : answer.value === false ? "no" : answer.value;
+                const confidence =
+                    answer.confidence != null
+                        ? " \u2014 confidence " + Number(answer.confidence).toFixed(3)
+                        : "";
+                html +=
+                    "<li><code>" +
+                    this._escapeHtml(String(answer.field)) +
+                    "</code> = " +
+                    this._escapeHtml(String(value)) +
+                    this._escapeHtml(confidence) +
+                    "</li>";
+            });
+            html += "</ul>";
+        }
+        return html;
+    },
+
     _parseTestError(rawError) {
         if (!rawError) return { message: "Unknown error", detail: "" };
         const jsonMatch = rawError.match(
@@ -870,13 +1058,17 @@ window.settingsModels = {
                 }
                 title.textContent = "Connection Successful";
                 title.className = "m-0 text-green-700 dark:text-green-400";
+                const probe = result.probe;
                 testStatus.innerHTML =
                     '<div class="p-4 bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-700 rounded-lg">' +
                     '<div class="flex items-center gap-2 mb-3">' +
                     '<svg class="w-6 h-6 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>' +
-                    '<span class="text-green-800 dark:text-green-300 font-semibold text-base">Model is reachable</span></div>' +
+                    '<span class="text-green-800 dark:text-green-300 font-semibold text-base">' +
+                    (probe ? "Decision model answered" : "Model is reachable") +
+                    "</span></div>" +
                     '<div class="text-green-700 dark:text-green-400 text-sm"><strong>Endpoint:</strong> ' +
                     this._escapeHtml(result.message) + "</div>" +
+                    (probe ? this._renderProbe(probe) : "") +
                     '<div class="text-green-600 dark:text-green-500 text-sm mt-1"><strong>Available models:</strong> ' +
                     result.available_models + "</div></div>";
             } else {

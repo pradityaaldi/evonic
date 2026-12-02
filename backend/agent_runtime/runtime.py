@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import mimetypes
 import os
+import re
 import signal
 import sys
 import time
@@ -32,6 +33,7 @@ from config import AGENT_TIMEOUT_RETRIES as MAX_TIMEOUT_RETRIES, AGENT_QUEUE_WOR
 from backend.agent_runtime import context as _ctx
 from backend.agent_runtime import llm_loop as _loop
 from backend.agent_runtime import summarizer as _sum
+from backend.agent_runtime import session_tools as _session_tools
 from backend.agent_runtime.concurrency import ConcurrencyManager
 from backend.agent_state import AgentState
 from backend.channels.registry import channel_manager
@@ -134,8 +136,14 @@ _ATTACHMENT_URL_RE = re.compile(r'^/api/attachments/(\d+)(?:/view)?$')
 
 
 def _append_attachment_context(content: str, attachment_infos, attachment_info,
-                               agent: dict, has_describe_image: bool) -> str:
-    """Append context notes for plural attachments with a legacy singular fallback."""
+                               agent: dict, has_describe_image: bool,
+                               native_image: bool = False) -> str:
+    """Append context notes for plural attachments with a legacy singular fallback.
+
+    ``native_image`` mirrors ``context.build_attachment_note()``: when the image
+    is delivered to the model natively, both paths omit the ``describe_image``
+    hint so the note never contradicts the request.
+    """
     if not isinstance(attachment_infos, list):
         attachment_infos = []
     attachment_infos = [info for info in attachment_infos if isinstance(info, dict)]
@@ -160,10 +168,12 @@ def _append_attachment_context(content: str, attachment_infos, attachment_info,
             sz = f"{sb} B"
         label = f"Attachment #{index}" if len(attachment_infos) > 1 else "Attachment"
         note = f"\n\n[{label}: {fn} ({mt}, {sz})]\nFile path: {fp}"
-        if is_img and has_describe_image:
-            note += "\nUse the `describe_image` tool to view and analyze this image."
+        if is_img:
+            note += _ctx.image_tool_hint(has_describe_image, native_image)
         if is_audio and agent.get('audio_enabled'):
             note += "\nUse the `transcribe_audio` tool to listen to this audio."
+        if mt and mt.startswith('video/') and has_describe_image:
+            note += _ctx.VIDEO_DESCRIBE_HINT
         notes.append(note)
     return content.rstrip() + ''.join(notes) if notes else content
 
@@ -233,6 +243,75 @@ def _apply_restart_origin_guard(agent_context: dict, assigned_tool_ids: list,
     ]
     agent_context['assigned_tool_ids'] = assigned_tool_ids
     return assigned_tool_ids, tools
+
+
+LEND_TOOLS_MAX = _session_tools.MAX_LENT
+
+
+def _apply_lent_tools(agent_context: dict, assigned_tool_ids: list,
+                      tools: list, metadata: dict,
+                      session_id: str = None, agent_id: str = None) -> tuple:
+    """Add the tools an in-platform sender lends, and no other.
+
+    Two sources are merged, both validated by ``session_tools`` (the tool must
+    be the lending plugin's own, that plugin must be enabled, its backend must
+    exist, and no core tool may be shadowed):
+
+    * ``metadata['lend_tools']`` — the tools a plugin lends with the message it
+      sends. They are advertised and authorized for the turn that answers it.
+    * the grants of ``session_id`` — the same tools, remembered for as long as
+      that inter-agent conversation lives, so the agent can keep using them in
+      its next turns without being assigned anything.
+
+    Neither ever enters the agent's assignments, and neither is written by the
+    agent itself: the metadata is built by the core, and a grant needs an
+    inter-agent session to exist at all.
+
+    A lending problem must never be able to kill a turn: anything that goes
+    wrong here is logged and the turn continues without lent tools.
+    """
+    try:
+        seen = {t.get('function', {}).get('name') for t in tools}
+        lent_ids = list(assigned_tool_ids)
+        added = False
+
+        def add(owner: str, tool_ids) -> None:
+            nonlocal added
+            for tool_id, fn in _session_tools.lent_tool_defs(owner, tool_ids):
+                name = fn.get('name')
+                if not name or name in seen:
+                    continue
+                seen.add(name)
+                tools.append({'type': 'function', 'function': fn})
+                if tool_id not in lent_ids:
+                    lent_ids.append(tool_id)
+                added = True
+
+        meta = metadata if isinstance(metadata, dict) else {}
+        owner = str(meta.get('lend_tools_from') or '').strip()
+        wanted = meta.get('lend_tools')
+        if owner and isinstance(wanted, (list, tuple)) and wanted:
+            add(owner, list(wanted)[:LEND_TOOLS_MAX])
+            if session_id and agent_id:            # keep them for the rest of the conversation
+                _session_tools.grant(session_id, agent_id, owner,
+                                     list(wanted)[:LEND_TOOLS_MAX],
+                                     granted_by=meta.get('from_agent_id'))
+
+        if session_id and agent_id:                # tools lent earlier in this session
+            by_owner: Dict[str, List[str]] = {}
+            for row in _session_tools.grants_for(session_id, agent_id):
+                by_owner.setdefault(str(row.get('owner') or ''), []).append(str(row.get('tool_id') or ''))
+            for grant_owner, ids in by_owner.items():
+                if grant_owner:
+                    add(grant_owner, [i for i in ids if i])
+
+        if added:
+            agent_context['assigned_tool_ids'] = lent_ids
+        return lent_ids, tools
+    except Exception:
+        _logger.warning('Lent tools ignored for this turn (session=%s, agent=%s)',
+                        session_id, agent_id, exc_info=True)
+        return assigned_tool_ids, tools
 
 
 def _should_wrap_user_message(agent: dict) -> bool:
@@ -690,6 +769,12 @@ class _ShutdownManager:
         self._signal_registered = False
 
 
+def _session_memory_blocked(session_id) -> bool:
+    """True for a session flagged not to be remembered (``notify_agent(save_memory=False)``)."""
+    from backend.ephemeral_sessions import is_memory_blocked
+    return is_memory_blocked(session_id or '')
+
+
 class AgentRuntime:
     # State containers — reduce class-level attributes from 23 to 5
     _session_store = _SessionStore()
@@ -725,20 +810,22 @@ class AgentRuntime:
         #  being registered once but workers being tracked per-instance)
         # We don't hold a class-level workers list here — instances call
         # _join_workers() themselves. The executor is shared, so we shut it down.
-        _logger.info("Stopping detached background jobs...")
-        try:
-            from backend.agent_runtime.background_jobs import background_jobs
-            from backend.tools.lib.exec_backend import registry
-            for job in list(background_jobs._jobs.values()):
-                if job.status != "running":
-                    continue
-                backend = registry.get_backend(job.session_id, {})
-                background_jobs.stop_for_session(
-                    job.session_id,
-                    lambda script, backend=backend: backend.run_bash(script, 15, {}),
-                )
-        except Exception:
-            _logger.exception("Failed to stop detached background jobs")
+        from backend.restart import restarting
+        if restarting.is_set():
+            _logger.info("Restarting — leaving detached background jobs running")
+        else:
+            _logger.info("Stopping detached background jobs...")
+            try:
+                from backend.agent_runtime.background_jobs import background_jobs
+                from backend.tools.lib.exec_backend import registry
+                for job in background_jobs.all_running():
+                    backend = registry.get_backend(job.session_id, {})
+                    background_jobs.stop_for_session(
+                        job.session_id,
+                        lambda script, backend=backend: backend.run_bash(script, 15, {}),
+                    )
+            except Exception:
+                _logger.exception("Failed to stop detached background jobs")
 
         # Messaging channels own child processes (the WhatsApp bridge). Without this they outlive the app, keep the
         # WhatsApp session connected but unmanaged, and block the next start ("auth directory is already owned").
@@ -1940,6 +2027,7 @@ class AgentRuntime:
             'agent_id': agent_id,
             'session_id': ctx.session_id,
             'turn_id': ctx.turn_id,
+            'external_user_id': ctx.external_user_id,
             'ts': int(time.time() * 1000),
         })
         _turn_start = time.time()
@@ -2204,7 +2292,11 @@ class AgentRuntime:
             """Skip messages that appear in UI but must not enter LLM context."""
             meta = msg.get('metadata') or {}
             return bool(meta.get('busy_ack') or meta.get('busy_rejection')
-                        or meta.get('evonet_offline') or meta.get('bash_exec'))
+                        or meta.get('evonet_offline') or meta.get('bash_exec')
+                        # Loop-detection force-stop instructions are audit rows for
+                        # the turn that was steered; replaying them into later turns
+                        # would ask the model to "revert" work it already finished.
+                        or meta.get('force_stop'))
 
         def _is_slash_command_msg(msg: dict) -> bool:
             """Skip slash command user messages and their assistant responses.
@@ -2513,6 +2605,8 @@ class AgentRuntime:
             # No DB assignment needed — every vision-capable agent can analyze images.
             if agent.get('vision_enabled', 1) and 'describe_image' not in assigned_tool_ids:
                 assigned_tool_ids.append('describe_image')
+            if agent.get('vision_enabled', 1) and 'describe_video' not in assigned_tool_ids:
+                assigned_tool_ids.append('describe_video')
 
             # ask_user is on unless the agent turned it off.
             if agent.get('ask_user_enabled', 1) and 'ask_user' not in assigned_tool_ids:
@@ -2521,6 +2615,12 @@ class AgentRuntime:
             # Agents with audio_enabled automatically get transcribe_audio.
             if agent.get('audio_enabled') and 'transcribe_audio' not in assigned_tool_ids:
                 assigned_tool_ids.append('transcribe_audio')
+
+            # Implicit companions (monitor wherever bash is available). Must
+            # match build_tools(), otherwise the authorization guard rejects a
+            # tool the model was told to use.
+            from backend.agent_runtime.tool_assignment import apply_implicit_tools
+            apply_implicit_tools(assigned_tool_ids)
 
             # Resolve workspace: workplace config takes priority over agent.workspace.
             # For tunnel workplaces, never fall back to the agent's /workspace path —
@@ -2636,6 +2736,15 @@ class AgentRuntime:
                     agent_context['trusted_attachment_mime_types'] = _att_mime_types
                 if _att_paths:
                     agent_context['trusted_attachment_paths'] = _att_paths
+
+        # Tools a plugin lends for this message, plus the ones already lent to this
+        # conversation (an inter-agent session). Must run before the loop builds its
+        # executor, and must never be able to interrupt the turn.
+        assigned_tool_ids, tools = _apply_lent_tools(
+            agent_context, assigned_tool_ids, tools,
+            _trusted_meta if isinstance(_trusted_meta, dict) else {},
+            session_id=ctx.session_id, agent_id=db_agent_id,
+        )
 
         # A turn started by a message marked "not to be remembered" (notify_agent save_memory=False) must not write
         # to memory or the knowledge base either: the message's own flag only keeps it out of the summaries.
@@ -2884,9 +2993,10 @@ class AgentRuntime:
             is_error = False
 
         # Trigger background summarization via shared executor (skip for cross-agent sessions — the session
-        # owner's own turns will handle summarization when needed)
+        # owner's own turns will handle summarization when needed, and for a session flagged not to be remembered
+        # (notify_agent save_memory=False): nothing from it may become memory, so there is nothing to summarize)
         threshold = agent.get('summarize_threshold', 3)
-        if threshold and threshold > 0 and db_agent_id == agent_id:
+        if threshold and threshold > 0 and db_agent_id == agent_id and not _session_memory_blocked(ctx.session_id):
             self._bg_executor.submit(
                 _sum.maybe_summarize,
                 agent, ctx.session_id,
@@ -3214,13 +3324,26 @@ class AgentRuntime:
         """Admin takeover: save message as assistant and send via channel.
 
         ``actions`` (see backend.channel_actions) are validated up front and
-        raise ChannelActionError when malformed.
+        raise ChannelActionError when malformed. True when the session exists
+        and the message was saved, whatever the channel did with it; use
+        ``deliver_as_bot`` to know that.
+        """
+        return self.deliver_as_bot(session_id, text, metadata=metadata, actions=actions)['saved']
+
+    def deliver_as_bot(self, session_id: str, text: str,
+                       metadata: dict | None = None,
+                       actions: list | None = None) -> dict:
+        """``send_as_bot``, saying what became of the send: ``{'saved', 'status', 'error'}``.
+
+        ``status`` is ``sent`` (or ``queued``, by a channel that sends from a queue), ``failed``, ``unknown`` (it timed
+        out after it was handed over and may have arrived: do not send it again unasked), ``no_channel`` (a session with
+        no channel, such as the web chat, where the saved message is what the person reads) or ``no_session``.
         """
         from backend.channel_actions import normalize_actions
         actions = normalize_actions(actions)
         session = db.get_session_with_details(session_id)
         if not session:
-            return False
+            return {'saved': False, 'status': 'no_session', 'error': 'session not found'}
         meta = {'admin_takeover': True}
         if metadata:
             meta.update(metadata)
@@ -3245,18 +3368,16 @@ class AgentRuntime:
             'sender': 'admin',
         })
         # Send via channel if available
-        if session.get('channel_id'):
-            instance = channel_manager._active.get(session['channel_id'])
-            if instance and instance.is_running:
-                try:
-                    if actions:
-                        instance.send_message_with_actions(
-                            session['external_user_id'], text, actions)
-                    else:
-                        instance.send_message(session['external_user_id'], text)
-                except Exception as e:
-                    _logger.error("send_as_bot channel error: %s", e)
-        return True
+        if not session.get('channel_id'):
+            return {'saved': True, 'status': 'no_channel', 'error': None}
+        instance = channel_manager._active.get(session['channel_id'])
+        if not instance or not instance.is_running:
+            _logger.error("send_as_bot: channel %s is not running", session['channel_id'])
+            return {'saved': True, 'status': 'failed', 'error': 'the channel is not running'}
+        result = instance.deliver(session['external_user_id'], text, actions=actions or None)
+        if result['status'] not in ('sent', 'queued'):
+            _logger.error("send_as_bot channel error (%s): %s", result['status'], result['error'])
+        return {'saved': True, **result}
 
     def send_file_as_bot(self, session_id: str, file_path: str,
                          caption: str | None = None,

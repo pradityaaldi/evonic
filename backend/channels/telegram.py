@@ -8,31 +8,9 @@ import time
 import threading
 from typing import Dict, Any, Optional, Tuple
 from backend.channels.base import BaseChannel, strip_system_tags, unique_attachment_path
+from backend.channels.text_utils import sanitize_filename as _sanitize_filename, human_size as _human_size
 
 _logger = logging.getLogger(__name__)
-
-
-def _sanitize_filename(name: str) -> str:
-    """Sanitize a filename to a safe ASCII slug, max 120 chars."""
-    if not name:
-        return 'file'
-    cleaned = re.sub(r'[^A-Za-z0-9._-]', '_', name)[:120]
-    return cleaned or 'file'
-
-
-def _human_size(size_bytes: Optional[int]) -> str:
-    """Render a byte count as a human-friendly string."""
-    if size_bytes is None or size_bytes < 0:
-        return '0B'
-    units = ['B', 'KB', 'MB', 'GB']
-    n = float(size_bytes)
-    for unit in units:
-        if n < 1024 or unit == units[-1]:
-            if unit == 'B':
-                return f"{int(n)}{unit}"
-            return f"{n:.1f}{unit}"
-        n /= 1024
-    return f"{int(size_bytes)}B"
 
 
 _TG_FILE_TYPE_DEFAULT_MIME = {
@@ -287,48 +265,6 @@ async def _ingest_photo(message, context, agent_id, session_id, user_id,
             )
 
     return image_url, info_line
-
-
-async def _ingest_video(message, context, agent_id, session_id, user_id,
-                        channel_id, db):
-    """Handle video/video_note messages: multimodal conversion when video_enabled.
-
-    Returns ``(video_url, info_line)``: either or both may be ``None``.
-    """
-    has_video = bool(getattr(message, 'video', None))
-    has_video_note = bool(getattr(message, 'video_note', None))
-    if not (has_video or has_video_note):
-        return None, None
-
-    if has_video:
-        obj = message.video
-        video_mime = getattr(obj, 'mime_type', None) or 'video/mp4'
-        video_file_type = 'video'
-    else:
-        obj = message.video_note
-        video_mime = 'video/mp4'
-        video_file_type = 'video_note'
-
-    video_file_id = obj.file_id
-    video_size = getattr(obj, 'file_size', None)
-    video_url = None
-
-    agent = db.get_agent(agent_id)
-    if agent and agent.get('video_enabled'):
-        # Size guard: skip base64 for files > 20 MB
-        if not video_size or video_size <= 20 * 1024 * 1024:
-            try:
-                file = await context.bot.get_file(video_file_id)
-                video_bytes = await file.download_as_bytearray()
-                b64 = base64.b64encode(bytes(video_bytes)).decode('utf-8')
-                video_url = f"data:{video_mime};base64,{b64}"
-            except Exception as e:
-                _logger.error(
-                    "Failed to convert video to base64 for agent %s: %s",
-                    agent_id, e, exc_info=True,
-                )
-
-    return video_url, None
 
 
 def _extract_name(text: str) -> str:
@@ -626,13 +562,6 @@ class TelegramChannel(BaseChannel):
                     user_id, channel_id, db,
                 )
 
-                # Video multimodal ingestion. Audio is attachment-only —
-                # agents listen to it via the transcribe_audio tool instead.
-                video_url, _ = await _ingest_video(
-                    update.message, context, agent_id, session_id,
-                    user_id, channel_id, db,
-                )
-
                 # Compose `info_line` once — the two helpers are mutually
                 # exclusive by message shape, so at most one is non-None.
                 info_line = non_photo_info or photo_info
@@ -640,13 +569,9 @@ class TelegramChannel(BaseChannel):
                     text = info_line + (f"\n{text}" if text else '')
 
                 # Drop empty updates per legacy behavior.
-                has_any_media = image_url or video_url
                 if has_photo or has_image_doc:
                     if image_url is None and not text:
                         return
-                elif has_any_media:
-                    if not text:
-                        text = '[Video]'
                 elif not text:
                     return
 
@@ -693,7 +618,7 @@ class TelegramChannel(BaseChannel):
 
                 result = agent_runtime.handle_message(
                     agent_id, user_id, final_text, channel_id,
-                    image_url=image_url, video_url=video_url,
+                    image_url=image_url,
                     metadata={"channel_message_id": str(update.message.message_id)},
                 )
                 if result.get('buffered'):
@@ -1132,7 +1057,7 @@ class TelegramChannel(BaseChannel):
 
     def _do_send(self, external_user_id: str, text: str):
         if not self._app:
-            return
+            raise RuntimeError('the Telegram bot is not connected')
         text = _strip_markdown(text)
         for chunk in _split_message(text):
             self._run_async(self._app.bot.send_message(chat_id=external_user_id, text=chunk))
@@ -1153,6 +1078,7 @@ class TelegramChannel(BaseChannel):
             self.send_message(external_user_id, text, session_id=session_id)
             return
         if not self._app:
+            self._store_send_error(external_user_id, 'the Telegram bot is not connected')
             return
         with self._buf_lock:
             pending = self._buf.pop(external_user_id, None)
@@ -1171,7 +1097,7 @@ class TelegramChannel(BaseChannel):
                     chat_id=external_user_id, text=chunk, reply_markup=markup))
             self._last_sent[external_user_id] = time.time()
         except Exception as e:
-            self._store_send_error(external_user_id, str(e))
+            self._store_send_failure(external_user_id, e)
             return
         from backend.event_stream import event_stream
         event_stream.emit('message_sent', {

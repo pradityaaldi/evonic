@@ -21,6 +21,7 @@ import threading
 from typing import Dict, Any, Optional, List, Tuple
 
 from backend.channels.base import BaseChannel, strip_system_tags, unique_attachment_path
+from backend.channels.text_utils import sanitize_filename as _sanitize_filename, human_size as _human_size
 
 _logger = logging.getLogger(__name__)
 
@@ -29,33 +30,9 @@ _DISCORD_MAX_LEN = 1900
 # Non-boosted guild upload limit. Files larger than this are rejected.
 _DISCORD_MAX_FILE_BYTES = 8 * 1024 * 1024
 # Multimodal size guards (mirror Telegram channel).
-_VIDEO_MAX_BYTES = 20 * 1024 * 1024
 
 # Matches a bot mention (<@id> or <@!id>) so it can be stripped from guild text.
 _MENTION_RE = re.compile(r'<@!?(\d+)>')
-
-
-def _sanitize_filename(name: str) -> str:
-    """Sanitize a filename to a safe ASCII slug, max 120 chars."""
-    if not name:
-        return 'file'
-    cleaned = re.sub(r'[^A-Za-z0-9._-]', '_', name)[:120]
-    return cleaned or 'file'
-
-
-def _human_size(size_bytes: Optional[int]) -> str:
-    """Render a byte count as a human-friendly string."""
-    if size_bytes is None or size_bytes < 0:
-        return '0B'
-    units = ['B', 'KB', 'MB', 'GB']
-    n = float(size_bytes)
-    for unit in units:
-        if n < 1024 or unit == units[-1]:
-            if unit == 'B':
-                return f"{int(n)}{unit}"
-            return f"{n:.1f}{unit}"
-        n /= 1024
-    return f"{int(size_bytes)}B"
 
 
 def _split_message(text: str, max_len: int = _DISCORD_MAX_LEN) -> List[str]:
@@ -380,17 +357,16 @@ class DiscordChannel(BaseChannel):
         session_id = db.get_or_create_session(agent_id, user_id, channel_id)
 
         # Media / attachment ingestion.
-        image_url, video_url, info_lines = await self._ingest_attachments(
+        image_url, info_lines = await self._ingest_attachments(
             message, agent_id, session_id, user_id, channel_id, db,
         )
         if info_lines:
             prefix = "\n".join(info_lines)
             text = prefix + (f"\n{text}" if text else '')
 
-        has_any_media = image_url or video_url
-        if has_any_media and not text:
-            text = '[Image]' if image_url else '[Video]'
-        elif not text and not has_any_media:
+        if image_url and not text:
+            text = '[Image]'
+        elif not text and not image_url:
             return
 
         # Respect the per-session bot toggle.
@@ -430,7 +406,7 @@ class DiscordChannel(BaseChannel):
         from backend.agent_runtime import agent_runtime
         result = agent_runtime.handle_message(
             agent_id, user_id, final_text, channel_id,
-            image_url=image_url, video_url=video_url,
+            image_url=image_url,
             metadata={"channel_message_id": str(message.id)},
         )
         if result.get('buffered'):
@@ -461,17 +437,16 @@ class DiscordChannel(BaseChannel):
                                                            List[str]]:
         """Download Discord attachments: build multimodal data URLs and persist rows.
 
-        Audio is attachment-only — agents listen to it via the transcribe_audio
-        tool instead of inline multimodal input.
+        Audio and video are attachment-only — agents use the transcribe_audio
+        and describe_video tools instead of inline multimodal input.
 
-        Returns ``(image_url, video_url, info_lines)``.
+        Returns ``(image_url, info_lines)``.
         """
         attachments = list(getattr(message, 'attachments', []) or [])
         if not attachments:
-            return None, None, []
+            return None, []
 
         image_url = None
-        video_url = None
         info_lines: List[str] = []
 
         agent = db.get_agent(agent_id)
@@ -491,11 +466,6 @@ class DiscordChannel(BaseChannel):
                 if is_image and agent and agent.get('vision_enabled') and image_url is None:
                     data = await att.read()
                     image_url = self._to_jpeg_data_url(data)
-                elif is_video and agent and agent.get('video_enabled') and video_url is None:
-                    if not size_bytes or size_bytes <= _VIDEO_MAX_BYTES:
-                        data = await att.read()
-                        b64 = base64.b64encode(data).decode('utf-8')
-                        video_url = f"data:{content_type or 'video/mp4'};base64,{b64}"
             except Exception as e:
                 _logger.error(
                     "Discord channel %s: failed to read attachment %s: %s",
@@ -551,7 +521,7 @@ class DiscordChannel(BaseChannel):
                     channel_id, original_filename, e, exc_info=True,
                 )
 
-        return image_url, video_url, info_lines
+        return image_url, info_lines
 
     @staticmethod
     def _to_jpeg_data_url(data: bytes) -> str:

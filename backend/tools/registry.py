@@ -246,6 +246,30 @@ class ToolRegistry:
                     }
             skill_id = fn_to_skill.get(function_name)
             plugin_id = fn_to_plugin.get(function_name)
+            if not skill_id and not plugin_id:
+                # use_skill assigns lazy skill tools mid-turn, after the maps were built
+                for tid in ctx.get('assigned_tool_ids', []):
+                    parts = tid.split(':', 2)
+                    if len(parts) == 3 and parts[0] == 'skill' and parts[2] == function_name:
+                        skill_id = parts[1]
+                        break
+            # Learned-skill tools are scripts run through bash/runpy, never an
+            # in-process module. A global skill with the same id always wins.
+            if skill_id:
+                from backend import learned_skills
+                if learned_skills.is_learned(ctx, skill_id):
+                    if ms and ms.is_blocked('bash') is True:
+                        return {
+                            "error": (
+                                f"'{function_name}' is blocked in '{ms.mode}' mode. "
+                                "Present your plan to the user first, then call set_mode(mode='execute') "
+                                "after they approve."
+                            ),
+                            "blocked_by": "agent_state",
+                            "current_mode": ms.mode,
+                        }
+                    ctx['_skip_safety'] = agent_context.get('_skip_safety', False)
+                    return learned_skills.run_tool(ctx, skill_id, function_name, arguments)
             module = self._load_tool_module(function_name, skill_id=skill_id,
                                             plugin_id=plugin_id)
             if module is None:
@@ -1092,7 +1116,7 @@ def _builtin_remember_factory(agent_context: dict):
 def _builtin_recall_factory(agent_context: dict):
     """Factory for the built-in 'recall' tool — searches long-term memory.
 
-    One tool, five modes:
+    One tool, six modes:
       - fts   (default): fast keyword search over remembered facts
       - key             : exact-key point lookup of the current value of a keyed
                           fact ('query' is the key, e.g. 'user.deploy_target')
@@ -1102,6 +1126,8 @@ def _builtin_recall_factory(agent_context: dict):
       - links           : the link neighborhood of a KB document (outgoing/incoming
                           references, dangling links, same-tag docs); 'query' is the
                           KB filename
+      - paths           : directories this agent's tools worked in most, recorded
+                          automatically ('query' optionally filters by substring)
     """
     from backend.agent_runtime.evomem_writer import EDGE_TYPES
     _edge_enum = sorted(EDGE_TYPES)
@@ -1118,12 +1144,12 @@ def _builtin_recall_factory(agent_context: dict):
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Keywords to search for; the memory key (e.g. 'user.deploy_target') when mode='key'; the entity name when mode='graph'; or the KB filename (e.g. 'evonic.md') when mode='links'."
+                        "description": "Keywords to search for; the memory key (e.g. 'user.deploy_target') when mode='key'; the entity name when mode='graph'; the KB filename (e.g. 'evonic.md') when mode='links'; or an optional substring filter (may be empty) when mode='paths'."
                     },
                     "mode": {
                         "type": "string",
-                        "enum": ["fts", "key", "think", "graph", "links"],
-                        "description": "Retrieval mode (default: fts). Use 'key' for the current value of a known memory key — fastest and most precise."
+                        "enum": ["fts", "key", "think", "graph", "links", "paths"],
+                        "description": "Retrieval mode (default: fts). Use 'key' for the current value of a known memory key — fastest and most precise. Use 'paths' for the directories you work in most."
                     },
                     "edge_type": {
                         "type": "string",
@@ -1174,6 +1200,12 @@ def _builtin_recall_factory(agent_context: dict):
                 pass
             return result
 
+        if mode == 'paths':
+            from models.db import db
+            dirs = db.get_frequent_dirs(agent_id, query)
+            if not dirs:
+                return {'frequent_dirs': [], 'hint': 'No directories recorded yet.'}
+            return {'frequent_dirs': dirs}
         if mode == 'key':
             return _augment(recall_by_key(agent_id, query))
         if mode == 'think':

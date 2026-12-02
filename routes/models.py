@@ -1,11 +1,15 @@
 import json
 import logging
+import math
+import re
+from datetime import datetime
 from typing import Any, Dict, List
 
 import requests
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 
-from backend.tools.lib.model_routing_contracts import ContractValidationError, parse_capabilities
+from backend import model_transfer
+from backend.tools.lib.model_routing_contracts import AdapterKey, ContractValidationError, parse_capabilities
 from models.db import db
 from models.mixins.models import LEGACY_MODEL_TYPES, MODEL_TYPES, normalize_model_type
 
@@ -29,6 +33,32 @@ def _sanitize_models(models: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return models
 
 
+_REASONING_EFFORT_VALUES = ("low", "medium", "high", "max")
+
+
+def _normalize_reasoning_effort(data: Dict[str, Any]):
+    """Normalize the optional per-model reasoning effort in place.
+
+    An absent key leaves the stored value alone. Empty (or explicit null)
+    clears it, so the provider's own default applies again. Returns an error
+    message, or None when the value is acceptable.
+    """
+    if "reasoning_effort" not in data:
+        return None
+    value = data["reasoning_effort"]
+    if value is None:
+        data["reasoning_effort"] = None
+        return None
+    value = str(value).strip().lower()
+    if not value:
+        data["reasoning_effort"] = None
+        return None
+    if value not in _REASONING_EFFORT_VALUES:
+        return f"reasoning_effort must be one of: {', '.join(_REASONING_EFFORT_VALUES)}"
+    data["reasoning_effort"] = value
+    return None
+
+
 def _normalize_base_url(data: Dict[str, Any]):
     """Normalize the optional per-model connection source in place.
 
@@ -49,6 +79,217 @@ def api_list_models():
     """List all models."""
     models = db.get_llm_models()
     return jsonify({"models": _sanitize_models(models)})
+
+
+@models_bp.route("/api/models/choices", methods=["GET"])
+def api_model_choices():
+    """The enabled chat models with what the model picker (ev-model-picker.js) shows of them: name, provider, model id,
+    context window, output limit, thinking, vision and temperature. Never a key or an address."""
+    from routes.agents import _model_detail
+    providers = {p["id"]: p.get("name", p["id"]) for p in db.get_providers()}
+    models = []
+    for m in db.get_enabled_llm_models():
+        d = _model_detail(m)
+        d["provider_name"] = providers.get(d["provider"], d["provider"])
+        d["is_default"] = bool(m.get("is_default"))
+        models.append(d)
+    return jsonify({"models": models})
+
+
+@models_bp.route("/api/models/export", methods=["GET"])
+def api_export_models():
+    """Download model configuration (models and their providers, no credentials) as JSON.
+
+    Every model by default; repeat ?id= to export only those models.
+    """
+    models = db.get_llm_models()
+    wanted = request.args.getlist("id")
+    filename = f"evonic-models-{datetime.now():%Y%m%d}.json"
+    if wanted:
+        chosen = [db.get_model_by_id(model_id) for model_id in wanted]   # also accepts legacy ids
+        chosen_ids = {m["id"] for m in chosen if m}
+        if not chosen_ids:
+            return jsonify({"error": "Model not found"}), 404
+        models = [m for m in models if m["id"] in chosen_ids]
+        if len(models) == 1:
+            filename = f"evonic-model-{re.sub(r'[^A-Za-z0-9._-]+', '-', models[0]['id'])}-{datetime.now():%Y%m%d}.json"
+    payload = model_transfer.build_export(db.get_providers(), models)
+    return Response(
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        mimetype="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# (minimum, maximum) for the numeric fields of an imported model
+_IMPORT_INT_FIELDS = {
+    "max_tokens": (1, 10_000_000), "timeout": (1, 86_400), "thinking_budget": (0, 10_000_000),
+    "model_max_concurrent": (1, 1_000), "context_window": (0, 100_000_000),
+}
+_IMPORT_DEFAULTS = {
+    "max_tokens": 32768, "timeout": 60, "thinking_budget": 0, "model_max_concurrent": 3, "context_window": 0,
+}
+_PROVIDER_ID = re.compile(r"[\w.:-]{1,64}")
+
+
+def _clean_import_model(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one model from an import file as creating it by hand would; raises ValueError."""
+    data: Dict[str, Any] = {}
+    for key in ("name", "provider", "model_name"):
+        value = str(entry.get(key) or "").strip()
+        if not value:
+            raise ValueError(f"{key} is required")
+        data[key] = value
+    model_id = str(entry.get("id") or "").strip()
+    if model_id and not re.fullmatch(r"\S{1,200}", model_id):
+        raise ValueError("id must be 1-200 characters without whitespace")
+    data["id"] = model_id or None
+
+    if entry.get("type") not in MODEL_TYPES + LEGACY_MODEL_TYPES:
+        raise ValueError(f"type must be one of: {', '.join(MODEL_TYPES)}")
+    data["type"] = normalize_model_type(entry["type"])
+
+    for key, (low, high) in _IMPORT_INT_FIELDS.items():
+        value = entry.get(key)
+        if value is None:
+            data[key] = _IMPORT_DEFAULTS[key]
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+            raise ValueError(f"{key} must be a number from {low} to {high}")
+        data[key] = int(value)
+    temperature = entry.get("temperature")
+    if temperature is not None:
+        if (isinstance(temperature, bool) or not isinstance(temperature, (int, float))
+                or not math.isfinite(temperature) or not 0 <= temperature <= 2):
+            raise ValueError("temperature must be a number from 0 to 2")
+    data["temperature"] = temperature
+    for key, default in (("thinking", 0), ("enabled", 1), ("vision_supported", 0)):
+        value = entry.get(key, default)
+        if not isinstance(value, (bool, int)) or value not in (0, 1, True, False):
+            raise ValueError(f"{key} must be true or false")
+        data[key] = int(value)
+
+    data["is_default"] = 0   # an import never chooses the default model, whatever the file says
+    data["base_url"] = entry.get("base_url")
+    data["reasoning_effort"] = entry.get("reasoning_effort")
+    error = _normalize_base_url(data) or _normalize_reasoning_effort(data)
+    if error:
+        raise ValueError(error)
+    try:
+        data["capabilities"] = parse_capabilities(entry.get("capabilities") or {
+            "version": "model-capabilities/v1", "operations": {"chat": "advertised"},
+            "schema_versions": [], "confidence": "unsupported", "data_egress": ["public"],
+        }).to_dict()
+    except ContractValidationError as e:
+        raise ValueError(f"capabilities: {e}") from e
+    return data
+
+
+@models_bp.route("/api/models/import", methods=["POST"])
+def api_import_models():
+    """Import models (and any provider they need) from an export file.
+
+    With dry_run the file is only checked and the outcome reported. Existing
+    providers and models are never modified: a provider that is already here is
+    reused, a model whose id is taken is skipped. Providers that have to be
+    created come without credentials.
+    """
+    body = request.get_json(silent=True) or {}
+    try:
+        file_providers, file_models = model_transfer.parse_payload(body.get("data"))
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    dry_run = bool(body.get("dry_run"))
+
+    existing_providers = {p["id"] for p in db.get_providers()}
+    current_models = db.get_llm_models()
+    existing_models = {m["id"] for m in current_models}
+
+    providers_report: Dict[str, List[Any]] = {"create": [], "existing": [], "errors": []}
+    models_report: Dict[str, List[Any]] = {"create": [], "skipped": [], "errors": []}
+
+    # Providers: reuse what is here, otherwise plan a creation without credentials
+    new_providers: Dict[str, Dict[str, Any]] = {}
+    bad_providers: Dict[str, str] = {}
+    for entry in file_providers:
+        pid = str(entry.get("id") or "").strip()
+        if pid in existing_providers:
+            providers_report["existing"].append(pid)
+            continue
+        if pid in new_providers or pid in bad_providers:
+            continue
+        try:
+            if not _PROVIDER_ID.fullmatch(pid):
+                raise ValueError("id must be 1-64 letters, digits, '.', ':', '_' or '-'")
+            new_providers[pid] = db._normalize_provider_data({
+                "id": pid, "name": str(entry.get("name") or pid).strip() or pid,
+                "type": str(entry.get("type") or "remote"), "base_url": entry.get("base_url") or "",
+                "adapter_key": entry.get("adapter_key"), "api_format": entry.get("api_format") or "openai",
+                "enabled": 1 if entry.get("enabled", True) else 0,
+                "auth_type": "api_key", "credential_source": "api_key",
+            })
+        except ValueError as e:
+            bad_providers[pid] = str(e)
+            providers_report["errors"].append({"id": pid, "error": str(e)})
+
+    # Models: validate each one, skip the ones already here
+    planned: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for entry in file_models:
+        label = str(entry.get("id") or entry.get("name") or "?")
+        try:
+            data = _clean_import_model(entry)
+            provider = data["provider"]
+            if provider in bad_providers:
+                raise ValueError(f"provider {provider} is invalid: {bad_providers[provider]}")
+            if provider not in existing_providers and provider not in new_providers:
+                raise ValueError(f"unknown provider: {provider}")
+        except ValueError as e:
+            models_report["errors"].append({"id": label, "error": str(e)})
+            continue
+        if data["id"] and (data["id"] in existing_models or data["id"] in seen_ids):
+            models_report["skipped"].append({"id": data["id"], "name": data["name"], "reason": "already exists"})
+            continue
+        if data["id"]:
+            seen_ids.add(data["id"])
+        planned.append(data)
+
+    if dry_run:
+        providers_report["create"] = [
+            pid for pid in new_providers if any(m["provider"] == pid for m in planned)
+        ]
+        models_report["create"] = [{"id": m["id"], "name": m["name"]} for m in planned]
+    else:
+        # Only a provider that some model needs is created
+        for pid, data in new_providers.items():
+            if not any(m["provider"] == pid for m in planned):
+                continue
+            try:
+                db.create_provider(data)
+                providers_report["create"].append(pid)
+            except Exception as e:
+                bad_providers[pid] = str(e)
+                providers_report["errors"].append({"id": pid, "error": str(e)})
+        for data in planned:
+            label = data["id"] or data["name"]
+            if data["provider"] in bad_providers:
+                models_report["errors"].append({"id": label, "error": f"provider {data['provider']} could not be created"})
+                continue
+            try:
+                new_id = db.create_model({k: v for k, v in data.items() if k != "id" or v})
+            except Exception as e:
+                models_report["errors"].append({"id": label, "error": str(e)})
+                continue
+            models_report["create"].append({"id": new_id, "name": data["name"]})
+
+    return jsonify({
+        "success": True,
+        "dry_run": dry_run,
+        "providers": providers_report,
+        "models": models_report,
+        # created providers carry no credentials; the user adds them in the provider settings
+        "needs_credentials": providers_report["create"],
+    })
 
 
 @models_bp.route("/api/models/<path:model_id>", methods=["GET"])
@@ -85,7 +326,7 @@ def api_create_model():
 
     if "api_key" in data:
         return jsonify({"success": False, "error": "new models must inherit credentials from their provider"}), 400
-    error = _normalize_base_url(data)
+    error = _normalize_base_url(data) or _normalize_reasoning_effort(data)
     if error:
         return jsonify({"success": False, "error": error}), 400
     try:
@@ -117,6 +358,7 @@ def api_create_model():
                 "timeout": data.get("timeout", 60),
                 "thinking": data.get("thinking", 0),
                 "thinking_budget": data.get("thinking_budget", 0),
+                "reasoning_effort": data.get("reasoning_effort"),
                 "temperature": data.get("temperature"),
                 "enabled": data.get("enabled", 1),
                 "is_default": data.get("is_default", 0),
@@ -155,7 +397,7 @@ def api_update_model(model_id):
     # Credentials stay provider-owned; the connection source may be overridden per model.
     if "api_key" in data:
         return jsonify({"success": False, "error": "model credentials are provider-owned; edit the provider instead"}), 400
-    error = _normalize_base_url(data)
+    error = _normalize_base_url(data) or _normalize_reasoning_effort(data)
     if error:
         return jsonify({"success": False, "error": error}), 400
     if "capabilities" in data:
@@ -224,6 +466,7 @@ def api_clone_model(model_id):
         "timeout": source.get("timeout", 60),
         "thinking": source.get("thinking", 0),
         "thinking_budget": source.get("thinking_budget", 0),
+        "reasoning_effort": source.get("reasoning_effort"),
         "temperature": source.get("temperature"),
         "enabled": source.get("enabled", 1),
         "is_default": 0,
@@ -333,6 +576,35 @@ def api_ping_model(model_id):
     return jsonify({"success": True, "latency_ms": latency, "reply": reply[:80]})
 
 
+def _systemone_model_probe(model_id: str, model: Dict[str, Any]):
+    """Probe a native ``systemone.questions.v1`` model with its real decision contract."""
+    from backend.tools.lib import systemone_probe
+
+    route = db.resolve_model_route(model_id) if hasattr(db, "resolve_model_route") else None
+    endpoint = (route.provider.endpoint if route else None) or model.get("base_url")
+    if not endpoint:
+        return jsonify({"success": False, "error": "No base_url configured", "status_code": 400}), 400
+
+    payload, status = systemone_probe.run_probe(
+        endpoint,
+        model_name=model.get("model_name"),
+        api_key=model.get("api_key"),
+        timeout=model.get("timeout"),
+        label=model_id,
+    )
+    if payload.get("success"):
+        _logger.info(
+            "systemone probe ok model=%s endpoint=%s latency_ms=%s",
+            model_id, endpoint, payload.get("latency_ms"),
+        )
+    else:
+        _logger.info(
+            "systemone probe failed model=%s endpoint=%s status=%s",
+            model_id, endpoint, payload.get("status_code"),
+        )
+    return jsonify(payload), status
+
+
 @models_bp.route("/api/models/<path:model_id>/test", methods=["POST"])
 def api_test_model(model_id):
     """Test connection to model endpoint."""
@@ -362,6 +634,12 @@ def api_test_model(model_id):
             client = CodexClient(token, base_url)
             result = client.test_connection()
             return jsonify(result)
+
+        # Native decision models speak their own contract: a real decision probe
+        # replaces the OpenAI-style ``GET {base_url}/models`` health check, which
+        # does not exist under a ``/v1/systemone`` endpoint.
+        if model.get("adapter_key") == AdapterKey.SYSTEMONE_QUESTIONS_V1.value:
+            return _systemone_model_probe(model_id, model)
 
         # Try to reach the base URL
         base_url = model.get("base_url")

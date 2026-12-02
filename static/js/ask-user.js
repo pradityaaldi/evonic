@@ -1,17 +1,20 @@
 /*
  * Ask User Question — web UI for the agent chat page.
  *
- * Loaded by templates/agent_detail.html. It polls /api/ask_user/pending for the page's
+ * Loaded by templates/agent_detail.html and templates/sessions.html. It polls /api/ask_user/pending for the page's
  * chat session, shows a pending question as the last item of the chat
  * messages, after the agent's output (locking the composer), and posts answers or cancels back. It only relies on the chat
  * page's element ids: #chat-input, #chat-send-btn, #chat-attach-btn,
- * #chat-file-preview, #chat-messages.
+ * #chat-file-preview, #chat-messages. On /sessions the composer is
+ * #reply-input / #reply-btn / #attach-btn and the session is the selected one.
  */
 (function () {
     'use strict';
 
     const $ = window.jQuery;
-    const composer = document.getElementById('chat-input');
+    const sessionsPage = !document.getElementById('chat-input') && !!document.getElementById('reply-input');
+    const composer = document.getElementById('chat-input') || document.getElementById('reply-input');
+    const composerButtonIds = sessionsPage ? ['reply-btn', 'attach-btn'] : ['chat-send-btn', 'chat-attach-btn'];
     if (!$ || !composer || window.__askUserLoaded) return;
     window.__askUserLoaded = true;
 
@@ -20,6 +23,11 @@
     function currentAgentId() {
         const match = location.pathname.match(/^\/agents\/([^/]+)\/?$/);
         return match ? decodeURIComponent(match[1]) : '';
+    }
+
+    // /sessions keeps the selected session in a page global (a top-level `let`).
+    function pageSessionId() {
+        return typeof currentSessionId !== 'undefined' ? currentSessionId : null;
     }
 
     let agentId = currentAgentId();
@@ -60,6 +68,15 @@
         if (messages) messages.scrollTop = messages.scrollHeight;
     }
 
+    // A card that opened while the user was away (or before the history finished
+    // rendering) is off-screen on return; bring it into view again once they are back.
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && cards.size) setTimeout(revealDock, 150);
+    });
+    window.addEventListener('focus', () => {
+        if (cards.size) setTimeout(revealDock, 150);
+    });
+
     // While a question is open the agent is blocked on it, so the composer is
     // locked: answering or cancelling the card is the only way forward.
     function lockComposer(locked) {
@@ -73,7 +90,7 @@
             delete composer.dataset.askPlaceholder;
         }
         composer.disabled = locked;
-        ['chat-send-btn', 'chat-attach-btn'].forEach(id => {
+        composerButtonIds.forEach(id => {
             const btn = document.getElementById(id);
             if (btn) btn.disabled = locked;
         });
@@ -92,7 +109,14 @@
         const open = list.children.length > 0;
         const wasHidden = dock.hidden;
         dock.hidden = !open;
-        if (open) { pinToEnd(); if (wasHidden) revealDock(); }
+        if (open) {
+            pinToEnd();
+            if (wasHidden) {
+                revealDock();
+                // History bubbles may still be rendering; scroll again once layout settles.
+                setTimeout(revealDock, 300);
+            }
+        }
         lockComposer(open);
         setWaitingLabel(open);
     }
@@ -408,20 +432,29 @@
 
     async function poll() {
         try {
-            const nextAgentId = currentAgentId();
-            if (nextAgentId !== agentId) {
-                // Cards belong to the previous agent's chat; they come back if the user returns.
-                agentId = nextAgentId;
-                sessionId = null;
-                expireAll();
+            if (sessionsPage) {
+                const next = pageSessionId();
+                if (next !== sessionId) {
+                    // Cards belong to the previously selected session; they come back if it is reopened.
+                    sessionId = next;
+                    expireAll();
+                }
+            } else {
+                const nextAgentId = currentAgentId();
+                if (nextAgentId !== agentId) {
+                    // Cards belong to the previous agent's chat; they come back if the user returns.
+                    agentId = nextAgentId;
+                    sessionId = null;
+                    expireAll();
+                }
+                if (agentId && (!sessionId || Date.now() - sessionFetchedAt > SESSION_REFRESH_MS)) await refreshSession();
             }
-            if (agentId && (!sessionId || Date.now() - sessionFetchedAt > SESSION_REFRESH_MS)) await refreshSession();
-            if (agentId && sessionId && !document.hidden) {
+            if ((sessionsPage || agentId) && sessionId && !document.hidden) {
                 const known = [...cards.keys()].join(',');
                 const res = await fetch(`/api/ask_user/pending?session_id=${encodeURIComponent(sessionId)}` +
                     (known ? `&known=${encodeURIComponent(known)}` : ''));
-                // Skip a response that raced an agent switch; the next tick asks for the new agent.
-                if (res.ok && currentAgentId() === agentId) {
+                // Skip a response that raced an agent/session switch; the next tick asks for the new one.
+                if (res.ok && (sessionsPage ? pageSessionId() === sessionId : currentAgentId() === agentId)) {
                     const data = await res.json();
                     Object.keys(data.resolved || {}).forEach(resolveCard);
                     (data.questions || []).forEach(addCard);

@@ -20,7 +20,7 @@ def execute(agent: dict, args: dict) -> Any:
     if db.get_setting("plugin_enabled:mcp_client") != "1":
         return {"error": "MCP Client plugin is disabled. Enable it in Plugins settings."}
 
-    from ._mcp_lib import MCPError, content_to_text, mcp_manager
+    from ._mcp_lib import MCPError, content_images, content_to_text, mcp_manager
 
     server = args.get("server")
     server = server.strip() if isinstance(server, str) else ""
@@ -57,9 +57,22 @@ def execute(agent: dict, args: dict) -> Any:
         return {"error": str(e), "server": server, "tool": tool}
 
     text = content_to_text(result.get("content"))
+    structured = result.get("structuredContent")
+    if structured is not None:
+        try:
+            sjson = json.dumps(structured, ensure_ascii=False, indent=1)
+        except (TypeError, ValueError):
+            sjson = str(structured)
+        if sjson not in text:
+            text = (text + "\n" if text else "") + sjson
     if len(text) > _MAX_RESULT_CHARS:
         text = text[:_MAX_RESULT_CHARS] + "\n...[output truncated by mcp_call]"
 
     if result.get("isError"):
         return {"error": text or "MCP tool reported an error", "server": server, "tool": tool}
-    return {"result": text, "server": server, "tool": tool}
+    out = {"result": text, "server": server, "tool": tool}
+    # Pictures the tool returned (a screenshot, a chart): the runtime stores them and shows them to the model
+    images = content_images(result.get("content"), label=f"{server} {tool}")
+    if images:
+        out["images"] = images
+    return out
