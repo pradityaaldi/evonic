@@ -128,6 +128,42 @@ _TASK_BOOKKEEPING_REMINDER = (
 # agent is reminded to reconcile its (still open) task list.
 _TASK_PROGRESS_NUDGE_EVERY = 8
 
+# A reply that claims an offered tool is unavailable and ends the turn is a
+# channel mix-up (typically a model that tried the native tool call of a CLI
+# provider with native tools disabled). Nudge it back into the loop, but cap the
+# attempts so a genuinely blocked turn still terminates.
+_FALSE_UNAVAILABILITY_NUDGE_MAX = 2
+
+# ── Pre-final interceptor correction budget ──────────────────────────────────
+# Interceptors may reject the model's candidate final answer and force the loop
+# to run again. That guardrail has to be bounded, otherwise a mis-tuned
+# interceptor can reject forever. In session 4f2a9c11 a reminder
+# interceptor rejected 52 consecutive answers of a single turn (358 LLM calls
+# total for roughly ten seconds of real work).
+#
+# Budget, per loop run (= per turn):
+#   * MAX_PRE_FINAL_INJECTIONS_PER_TURN   accepted interceptions, counted once
+#                                         per intercepted answer (not per
+#                                         injected message inside a batch);
+#   * MAX_PRE_FINAL_INJECTIONS_PER_INTERCEPTOR  accepted interceptions from a
+#                                         single interceptor id, so one noisy
+#                                         interceptor cannot starve the others.
+# Once either budget is exhausted the injection is dropped, one warning and one
+# timeline system note are emitted, and the candidate answer is delivered as-is.
+#
+# Note: with a single misbehaving interceptor the per-interceptor allowance is
+# what binds first (2 rejections), always inside the 3-per-turn aggregate.
+MAX_PRE_FINAL_INJECTIONS_PER_TURN = 3
+MAX_PRE_FINAL_INJECTIONS_PER_INTERCEPTOR = 2
+
+# Timeline note shown to the user when an answer is delivered while an
+# interceptor still wanted changes.
+_PRE_FINAL_INJECTION_CAP_NOTE = (
+    "[System] A validation hook still wanted changes to the answer, but its "
+    "per-turn correction budget is exhausted for this turn. The answer was "
+    "delivered as-is to keep the agent from looping."
+)
+
 
 def _build_task_progress_nudge(tasks: list) -> str:
     """Build the mid-turn reminder listing the agent's still-open tasks."""
@@ -161,9 +197,11 @@ from backend.agent_runtime.llm_response_parser import (
     should_nudge_continuation,
 )
 from backend.agent_runtime.llm_tool_executor import MAX_INJECTIONS_PER_LOOP
+from backend.agent_runtime.context_epoch import apply_epoch_aware_injections
 from backend.agent_runtime.loop_guard import (
     PostForceStopSupervisor,
     POST_FORCE_STOP_MAX_BATCHES,
+    POST_FORCE_STOP_REARM_BATCHES,
 )
 from backend.agent_runtime.quality_monitor import (
     QualityMonitor,
@@ -176,6 +214,8 @@ from backend.agent_runtime.output_parser import (
     has_malformed_calls,
     detect_all as detect_malformed_tool_calls,
     build_nudge_message as build_output_parser_nudge,
+    detect_unavailable_claims,
+    build_unavailability_nudge,
 )
 
 from models.db import db
@@ -196,6 +236,59 @@ def _count_tokens(text: str) -> int:
         return len(_tiktoken_enc.encode(text))
     except Exception:
         return len(text) // 4
+
+
+# ── Reasoning-fallback guard (Kanban #995) ──────────────────────────────────
+# The reasoning_content fallback (run_tool_loop, "Fallback: when content is
+# empty ...") promotes a reasoning-only turn to the final answer for backends
+# like Qwen via llama.cpp that put the whole answer in reasoning_content.
+# Such answers are short chat replies. A deliberation that runs to tens of
+# thousands of characters is chain-of-thought, not an answer: in session
+# 7e3d5b02 a 55,503-char thinking block (finish_reason=stop, 15,972 of
+# 16,384 completion tokens spent deliberating) was published verbatim as the
+# final response. Refuse promotion when the generation was truncated or the
+# reasoning is far above a sane answer size; the turn is then recovered
+# through the existing bounded empty-response nudge path — no second retry
+# mechanism.
+_MAX_PROMOTABLE_REASONING_CHARS = 4000
+
+# Nudge injected when the fallback was refused: the model deliberated but
+# never answered. Shares the empty-response recovery budget (2 injections)
+# so reasoning-only turns cannot spin the loop forever.
+_REASONING_ONLY_NUDGE = (
+    "[SYSTEM] Your previous response contained only reasoning "
+    "(chain-of-thought) and no answer or tool call. Stop deliberating: "
+    "give your final answer now, or call the tool you need."
+)
+
+# Shown to the user when reasoning-only recovery exhausts its budget. Short
+# and clear — the raw thinking is never dumped as the reply.
+_REASONING_EXHAUSTED_MSG = (
+    "Model produced only internal reasoning (no answer or tool call) even "
+    "after 2 recovery attempts — the turn was stopped to avoid showing raw "
+    "thinking as the reply. Please retry your request."
+)
+
+
+def _reasoning_fallback_safe(reasoning_text: str, finish_reason: str) -> bool:
+    """Whether a reasoning-only turn may be promoted to the final answer.
+
+    Promotion is refused when the generation was truncated
+    (``finish_reason == 'length'``) or the reasoning is far above a sane
+    answer size — either signal means the text is deliberation, not an
+    answer. A normal ``stop`` with a reasonably sized reasoning-only reply
+    (the llama.cpp Qwen case) is still promoted. Calls that ended by
+    ``generation_timeout`` never reach this code: the client converts them
+    to errors upstream (llm_client.py, finish_reason=length handling) and
+    the loop preserves their partial reasoning as ``thinking`` instead.
+    """
+    if not reasoning_text or not reasoning_text.strip():
+        return False
+    if (finish_reason or '').strip().lower() == 'length':
+        return False
+    if len(reasoning_text) > _MAX_PROMOTABLE_REASONING_CHARS:
+        return False
+    return True
 
 
 def _shutdown_parallel_pool(pool, futures) -> None:
@@ -321,25 +414,13 @@ def _sanitize_tool_call_pairs(messages: List[Dict[str, Any]]) -> bool:
 def _persist_agent_state_split(ms, agent_id, session_id, db_agent_id=None):
     """Persist agent state, splitting per-session vs global fields.
 
-    - focus/focus_reason are GLOBAL  -> upsert_agent_state(__agent__)
     - mode/tasks/plan_file/states/auto_trivial are PER-SESSION -> upsert_session_state(session_id)
     """
     raw = ms.serialize()
     data = json.loads(raw)
 
-    # Global: focus/focus_reason — merge with existing state to preserve
-    # extra keys set by other components (e.g. active_fallback_model_id)
-    existing_raw = db.get_agent_state(agent_id)
-    existing = json.loads(existing_raw) if existing_raw else {}
-    global_data = {
-        'focus': data.get('focus', False),
-        'focus_reason': data.get('focus_reason'),
-    }
-    existing.update(global_data)
-    db.upsert_agent_state(json.dumps(existing), agent_id=agent_id)
-
-    # Per-session: everything except focus/focus_reason. Merge with existing so
-    # extra keys set by other components (e.g. active_workspace) are preserved.
+    # Per-session: merge with existing so extra keys set by other components
+    # (e.g. active_workspace) are preserved.
     existing_session_raw = db.get_session_state(session_id, agent_id=agent_id)
     try:
         session_data = json.loads(existing_session_raw) if existing_session_raw else {}
@@ -549,6 +630,30 @@ def _session_override_fallbacks(session_data, override_model) -> List[Dict[str, 
     return models
 
 
+def _agent_fallback_models(agent_id: str) -> List[Dict[str, Any]]:
+    """Enabled models of the agent's ordered fallback chain, in order.
+
+    Prefers ``db.get_agent_fallback_models`` (the JSON chain) and falls back to
+    the single-model accessor when a caller or test double only provides that.
+    Missing or disabled models are skipped, like the global chains.
+    """
+    try:
+        chain = db.get_agent_fallback_models(agent_id)
+    except Exception:
+        chain = None
+    if isinstance(chain, list):
+        return [model for model in chain
+                if model and model.get('enabled', True)]
+    models: List[Dict[str, Any]] = []
+    try:
+        single = db.get_agent_fallback_model(agent_id)
+    except Exception:
+        single = None
+    if single and single.get('enabled', True):
+        models.append(single)
+    return models
+
+
 def run_tool_loop(agent: Dict[str, Any],
                   agent_context: dict,
                   messages: List[dict],
@@ -560,7 +665,8 @@ def run_tool_loop(agent: Dict[str, Any],
                   session_skill_tools: dict,
                   llm_log_path: str,
                   inject_queue=None,
-                  session_db_agent_id: str = None) -> tuple:
+                  session_db_agent_id: str = None,
+                  context_epoch: int = 0) -> tuple:
     """Call LLM in a loop, executing tool calls until a final text response.
 
     Returns (response_text, tool_trace, timeline) where:
@@ -736,14 +842,20 @@ def run_tool_loop(agent: Dict[str, Any],
     _force_stop_injected = False     # True after first force-stop injection
     # Sliding-window tool+args loop detector (window=10, threshold=5)
     _tool_call_window: collections.deque = collections.deque(maxlen=10)
-    _tool_args_force_stop_injected: bool = False
+    _tool_args_force_stop_injected: bool = False   # a force-stop is in effect
     _any_force_stop_injected: bool = False
     # Post-force-stop supervision, judged once per tool BATCH. Individual calls
     # are not counted: a parallel batch issues 2-4 calls per round, and an agent
     # that obeys the stop and starts doing real work must not be killed for it.
-    _post_force_stop_supervisor = PostForceStopSupervisor(POST_FORCE_STOP_MAX_BATCHES)
+    # Neutral (bookkeeping-only) batches are skipped by the supervisor, and a
+    # second force-stop becomes injectable once the loop judges
+    # POST_FORCE_STOP_REARM_BATCHES batches, so a resumed loop is warned again.
+    _post_force_stop_supervisor = PostForceStopSupervisor(
+        POST_FORCE_STOP_MAX_BATCHES, POST_FORCE_STOP_REARM_BATCHES)
     # Keys of the tool calls in the batch currently being processed.
     _batch_tool_keys: list = []
+    # Tool names of the same batch (neutral-batch classification).
+    _batch_tool_names: list = []
     # Continuation-nudge tracker
     _continuation_nudge_count: int = 0
     _last_nudged_content: Optional[str] = None  # content of the message that triggered a nudge
@@ -797,9 +909,9 @@ def run_tool_loop(agent: Dict[str, Any],
     # Workflow / control-plane tools are never pruned. They are characteristically
     # needed *late* in a turn (after the threshold has already been crossed) or at
     # the very start of the next one: state() drives the plugin state machines
-    # (e.g. state('kanban:finish') releases task focus) and use_skill() is the only
+    # (e.g. state('kanban:finish') closes a task) and use_skill() is the only
     # way to (re)load a lazy skill's toolset. Pruning them strands workflow state --
-    # the agent finishes a task but can never close it, leaving focus held.
+    # the agent finishes a task but can never close it.
     _ESSENTIAL_TOOLS = {'bash', 'runpy', 'read_file', 'str_replace', 'write_file', 'patch',
                         'set_mode', 'save_plan', 'update_tasks',
                         'state', 'use_skill', 'unload_skill'}
@@ -1216,13 +1328,20 @@ def run_tool_loop(agent: Dict[str, Any],
     # can classify the incoming user message and pre-set state (e.g. _approval_granted)
     # before the LLM attempts any tool calls.
     from backend.plugin_manager import run_message_interceptors as _pre_run_interceptors
-    for _pre_inj in _pre_run_interceptors(agent_id, '', messages):
+    for _pre_inj in _pre_run_interceptors(agent_id, '', messages, session_id=session_id):
         messages.append(_pre_inj)
 
     _iteration = 0          # counts actual tool-call rounds (what the user sees)
     _llm_call_count = 0      # counts every LLM API call (safety net for non-tool loops)
     _max_llm_calls = max_tool_iterations * 10  # hard cap on total LLM calls
     _injection_count = 0  # total injections in this loop run (capped to prevent infinite loops)
+    # Pre-final interceptor corrections, bounded per turn so a mis-tuned
+    # interceptor cannot reject the model's answer indefinitely (see the
+    # MAX_PRE_FINAL_INJECTIONS_* constants). Reset for every loop run.
+    _pre_final_injection_count = 0  # intercepted answers accepted this turn
+    _pre_final_injection_by_source: Dict[str, int] = {}  # per-interceptor accepted count
+    _pre_final_cap_notified = False  # one warning + one timeline note per turn
+    _false_unavail_nudges = 0  # corrective nudges for "tool X is unavailable" claims
     # Track whether we've already done a tool-call iteration (kept for future use).
     _had_tool_call_iteration = False
     _protocol_repair_attempts = 0  # one repair retry for invalid tool protocol
@@ -1276,6 +1395,12 @@ def run_tool_loop(agent: Dict[str, Any],
     # to avoid redundant DB reads in the loop iterations and tool result scans.
     _agent_ig_config = _get_agent_config_ig(agent_id)
 
+    # Context epoch this loop's ``messages`` were built under. An injected
+    # message tagged with a newer epoch means the session was cleared while
+    # this loop was still running; its in-memory history then predates the
+    # clear and must be discarded before the new task is processed.
+    _effective_epoch = context_epoch
+
     while _iteration < max_tool_iterations:
         _llm_call_count += 1
         # Hard cap on total LLM API calls (safety net for non-tool loops like
@@ -1286,12 +1411,18 @@ def run_tool_loop(agent: Dict[str, Any],
         # Drain injected user messages from mid-loop injection queue.
         # Multiple queued messages are merged into one to avoid consecutive user turns.
         if inject_queue is not None:
-            injected_parts = []
+            injected_items = []
             while True:
                 try:
-                    injected_parts.append(inject_queue.get_nowait()['content'])
+                    _item = inject_queue.get_nowait()
+                    injected_items.append((
+                        _item.get('epoch', _effective_epoch),
+                        _item.get('content', ''),
+                    ))
                 except queue.Empty:
                     break
+            injected_parts, _effective_epoch = apply_epoch_aware_injections(
+                messages, injected_items, _effective_epoch, session_id)
             if injected_parts:
                 merged = "\n\n".join(injected_parts)
                 if _native_image_mode:
@@ -1708,9 +1839,9 @@ def run_tool_loop(agent: Dict[str, Any],
             if error_type in ('provider_error', 'connection_error') and timeout_retries < max_timeout_retries:
                 timeout_retries += 1
                 from backend.agent_runtime import explorer as _explorer
-                _has_fallback = (
-                    _explorer.fallback_model(agent) or db.get_agent_fallback_model(agent_id)
-                ) is not None
+                _has_fallback = bool(
+                    _explorer.fallback_models(agent) or _agent_fallback_models(agent_id)
+                )
                 # If a fallback model is configured, only retry once then fall through
                 # to fallback logic (line ~573+). Without fallback: retry as usual.
                 if not _has_fallback or timeout_retries < 1:
@@ -1973,8 +2104,7 @@ def run_tool_loop(agent: Dict[str, Any],
             if not _fallback_candidates:
                 _fallback_candidates = _explorer.fallback_models(agent)
             if not _fallback_candidates:
-                _agent_fallback = db.get_agent_fallback_model(agent_id)
-                _fallback_candidates = [_agent_fallback] if _agent_fallback else []
+                _fallback_candidates = _agent_fallback_models(agent_id)
             _using_global_fallback = False
             if not _fallback_candidates and _using_global_default_model:
                 from backend.default_model_chain import get_fallback_models as _chain_models
@@ -2292,6 +2422,10 @@ def run_tool_loop(agent: Dict[str, Any],
         raw_content = msg.get('content', '')
         reasoning_content = msg.get('reasoning_content') or msg.get('reasoning')
         tool_calls = msg.get('tool_calls')
+        # Per-iteration flag (Kanban #995): set when the reasoning_content
+        # fallback was refused because the text is deliberation, not an
+        # answer. Drives the specific recovery nudge below.
+        _reasoning_fallback_refused = False
 
         # Fallback: parse Gemma4's native <|tool_call> pipe-delimited format
         # BEFORE checking for Qwen XML format. Gemma4's <|tool_call> contains
@@ -2344,10 +2478,24 @@ def run_tool_loop(agent: Dict[str, Any],
             # as the actual response content.
             # BUT: if reasoning_text contains XML tool calls (Qwen/Gemma4 format),
             # don't steal it — the CoT parser below handles those (line 1387+).
+            # AND (Kanban #995): only promote when the text is plausibly an answer.
+            # A truncated (finish_reason=length) or huge deliberation is raw
+            # chain-of-thought — refuse promotion, keep the reasoning as a
+            # timeline 'thinking' entry, and let the bounded empty-response
+            # recovery below nudge the model to answer.
             if not content and not embedded_final_in_reasoning and not tool_calls:
                 if '<tool_call>' not in reasoning_text and '<|tool_call>' not in reasoning_text:
-                    content = reasoning_text
-                    reasoning_text = ''
+                    _fr = (choice.get('finish_reason') or '').strip().lower()
+                    if _reasoning_fallback_safe(reasoning_text, _fr):
+                        content = reasoning_text
+                        reasoning_text = ''
+                    else:
+                        _reasoning_fallback_refused = True
+                        _logger.warning(
+                            "Reasoning fallback refused (agent=%s session=%s "
+                            "finish_reason=%s reasoning_chars=%d) — turn treated "
+                            "as incomplete, recovering via nudge",
+                            agent_id, session_id, _fr or '?', len(reasoning_text))
             event_stream.emit('llm_thinking', {
                 'agent_id': agent_id, 'session_id': session_id,
                 'external_user_id': external_user_id, 'channel_id': channel_id,
@@ -2443,6 +2591,38 @@ def run_tool_loop(agent: Dict[str, Any],
             })
             continue
 
+        # --- False "tool unavailable" guard -------------------------------
+        # A reply with no tool_calls that claims an *offered* tool is missing
+        # ("tool bash tidak tersedia di turn ini", "bash is not available, so I
+        # cannot ...") is almost always a channel mix-up: the model tried the
+        # native tool call of a CLI provider whose native tools are disabled,
+        # gave up, and answered in plain text. Accepting that as the final
+        # answer ends the turn with the task unfinished, so restate the tools
+        # and re-enter the loop (bounded, so a genuinely blocked turn ends).
+        if (not tool_calls and content and _effective_tools
+                and _false_unavail_nudges < _FALSE_UNAVAILABILITY_NUDGE_MAX):
+            _offered_names = {
+                t.get('function', {}).get('name', '') for t in _effective_tools}
+            _offered_names.discard('')
+            _claimed_tools = detect_unavailable_claims(content, sorted(_offered_names))
+            if _claimed_tools:
+                _false_unavail_nudges += 1
+                _logger.warning(
+                    "False tool-unavailability claim (agent=%s session=%s tools=%s) "
+                    "— nudging %d/%d",
+                    agent_id, session_id, _claimed_tools,
+                    _false_unavail_nudges, _FALSE_UNAVAILABILITY_NUDGE_MAX)
+                event_stream.emit('false_unavailability_nudge', {
+                    'agent_id': agent_id, 'session_id': session_id,
+                    'external_user_id': external_user_id, 'channel_id': channel_id,
+                    'claimed_tools': _claimed_tools,
+                    'attempt': _false_unavail_nudges,
+                })
+                messages.append({"role": "assistant", "content": content})
+                messages.append({"role": "user",
+                                 "content": build_unavailability_nudge(_claimed_tools)})
+                continue
+
         if content:
             is_final = not bool(tool_calls)
             # [DONE] is an internal nudge-response signal — never user-visible.
@@ -2467,18 +2647,29 @@ def run_tool_loop(agent: Dict[str, Any],
             # This handles models (e.g. Qwen3) that sometimes swallow the response
             # inside <think> tags, leaving content blank.
             # Allow up to 2 injections to recover from a bad first follow-up reply.
+            # The same bounded budget covers reasoning-only refusals (#995): the
+            # nudge there tells the model to stop deliberating and answer, so no
+            # second parallel retry mechanism is needed.
             _FOLLOWUP_SENTINEL = '[SYSTEM] Please continue and give your response.'
             if not content:
                 inject_count = sum(
                     1 for m in messages
-                    if m.get('role') == 'user' and m.get('content') == _FOLLOWUP_SENTINEL
+                    if m.get('role') == 'user'
+                    and m.get('content') in (_FOLLOWUP_SENTINEL, _REASONING_ONLY_NUDGE)
                 )
                 _logger.warning("Empty response detected (reasoning=%s, tool_calls=none, inject_count=%d)",
                                'present' if reasoning_content else 'none', inject_count)
                 if inject_count < 2:
-                    _logger.warning("Response recovery rule (%d/2) — injecting follow-up sentinel", inject_count + 1)
+                    if _reasoning_fallback_refused:
+                        _logger.warning(
+                            "Reasoning-only refusal recovery (%d/2) — injecting stop-deliberating nudge",
+                            inject_count + 1)
+                        _nudge_text = _REASONING_ONLY_NUDGE
+                    else:
+                        _logger.warning("Response recovery rule (%d/2) — injecting follow-up sentinel", inject_count + 1)
+                        _nudge_text = _FOLLOWUP_SENTINEL
                     messages.append({"role": "assistant", "content": ""})
-                    messages.append({"role": "user", "content": _FOLLOWUP_SENTINEL})
+                    messages.append({"role": "user", "content": _nudge_text})
                     continue
                 _logger.warning("Max recovery attempts reached — returning empty response")
 
@@ -2519,8 +2710,39 @@ def run_tool_loop(agent: Dict[str, Any],
             # Run interceptors before committing the final answer.
             # Plugins (e.g. kanban) can inspect the content and inject a
             # follow-up instruction that forces the LLM back into the loop.
+            # Each injection is attributed to its interceptor so the per-turn
+            # correction budget below can be enforced per interceptor too.
             from backend.plugin_manager import run_message_interceptors
-            pre_final_injections = run_message_interceptors(agent_id, content, messages)
+            _interceptor_injections = run_message_interceptors(
+                agent_id, content, messages, session_id=session_id,
+                with_sources=True)
+
+            # Enforce the pre-final interceptor correction budget. Anything the
+            # budget rejects is dropped (never the answer itself): after the
+            # caps the model's answer is delivered instead of being rejected
+            # again, which is what keeps the turn finite.
+            pre_final_injections: List[dict] = []
+            _budget_blocked_sources: List[str] = []
+            _budget_accepted_sources: List[str] = []
+            for _src, _inj in _interceptor_injections:
+                _src_key = str(_src or 'unknown')
+                if (_pre_final_injection_count >= MAX_PRE_FINAL_INJECTIONS_PER_TURN
+                        or _pre_final_injection_by_source.get(_src_key, 0)
+                        >= MAX_PRE_FINAL_INJECTIONS_PER_INTERCEPTOR):
+                    if _src_key not in _budget_blocked_sources:
+                        _budget_blocked_sources.append(_src_key)
+                    continue
+                if _src_key not in _budget_accepted_sources:
+                    _budget_accepted_sources.append(_src_key)
+                pre_final_injections.append(_inj)
+
+            if _budget_accepted_sources:
+                # Count one interception per intercepted answer, not per
+                # message inside the batch.
+                _pre_final_injection_count += 1
+                for _src_key in _budget_accepted_sources:
+                    _pre_final_injection_by_source[_src_key] = (
+                        _pre_final_injection_by_source.get(_src_key, 0) + 1)
 
             # Core guard: never let a final answer link local filesystem
             # paths — the user cannot open them (they render as broken
@@ -2618,6 +2840,37 @@ def run_tool_loop(agent: Dict[str, Any],
                     clear_active_goal(ms=_goal_ms, session_id=session_id,
                                       agent_id=agent_id, db_agent_id=db_agent_id)
 
+            # Nothing forced another pass: this answer is being delivered. If
+            # the interceptor budget is what stopped the corrections, say so
+            # once so the user understands why an interceptor is still unhappy.
+            # Emitted here (not before the goal gate) so the note only appears
+            # when the answer it explains is actually delivered.
+            if (_budget_blocked_sources and not _pre_final_cap_notified
+                    and not pre_final_injections):
+                _pre_final_cap_notified = True
+                # Rate limited to one warning per turn: this loop is hot.
+                _logger.warning(
+                    "Pre-final interceptor cap reached (agent=%s, session=%s): "
+                    "%d/%d intercepted answers accepted, per-interceptor budget "
+                    "%d — delivering the answer; blocked interceptor(s): %s",
+                    agent_id, session_id, _pre_final_injection_count,
+                    MAX_PRE_FINAL_INJECTIONS_PER_TURN,
+                    MAX_PRE_FINAL_INJECTIONS_PER_INTERCEPTOR,
+                    ", ".join(_budget_blocked_sources),
+                )
+                _cap_meta = {
+                    "pre_final_injection_cap": True,
+                    "accepted": _pre_final_injection_count,
+                    "max_per_turn": MAX_PRE_FINAL_INJECTIONS_PER_TURN,
+                    "max_per_interceptor": MAX_PRE_FINAL_INJECTIONS_PER_INTERCEPTOR,
+                    "blocked_interceptors": list(_budget_blocked_sources),
+                }
+                db.add_chat_message(session_id, 'system', _PRE_FINAL_INJECTION_CAP_NOTE,
+                                    agent_id=db_agent_id, metadata=_cap_meta)
+                chatlog.append({'type': 'system', 'session_id': session_id,
+                                'content': _PRE_FINAL_INJECTION_CAP_NOTE,
+                                'metadata': _cap_meta})
+
             # Final response — save with timeline metadata
             ms = agent_context.get('agent_state')
             # Skip the auto-complete guess when the agent reconciled its task
@@ -2646,8 +2899,14 @@ def run_tool_loop(agent: Dict[str, Any],
             # When recovery exhausted with empty content (e.g. the model wrapped
             # its whole reply in think tags — #642), still surface a visible final
             # so the chat UI renders a bubble and the thinking indicator resolves
-            # instead of hanging silently.
-            _display_content = content or "(No response)"
+            # instead of hanging silently. A reasoning-only refusal (#995) gets a
+            # specific error message instead of the generic placeholder — the raw
+            # thinking is never dumped as the reply.
+            _empty_placeholder = (
+                _REASONING_EXHAUSTED_MSG if _reasoning_fallback_refused
+                else "(No response)"
+            )
+            _display_content = content or _empty_placeholder
             _cl_meta = {'thinking_duration': _final_dur}
             if agent.get('send_intermediate_responses'):
                 _cl_meta['send_intermediate_responses'] = True
@@ -2689,7 +2948,7 @@ def run_tool_loop(agent: Dict[str, Any],
             ms = agent_context.get('agent_state')
             if ms is not None:
                 _persist_agent_state_split(ms, agent_id, session_id, db_agent_id)
-            final = content or "(No response)"
+            final = content or _empty_placeholder
             event_stream.emit('final_answer', {
                 'agent_id': agent_id, 'session_id': session_id,
                 'external_user_id': external_user_id, 'channel_id': channel_id,
@@ -2823,6 +3082,7 @@ def run_tool_loop(agent: Dict[str, Any],
         _tool_records = []       # [(tc, fn_name, args, pt)]
         _parallel_indices = set()
         _batch_tool_keys = []    # keys of THIS batch, for post-force-stop judging
+        _batch_tool_names = []   # tool names of THIS batch (neutral detection)
 
         for tc_idx, tc in enumerate(tool_calls):
             fn_name = tc['function']['name']
@@ -2972,6 +3232,7 @@ def run_tool_loop(agent: Dict[str, Any],
                 _tool_call_key = f"{fn_name}|"
                 _tool_call_window.append(_tool_call_key)
                 _batch_tool_keys.append(_tool_call_key)
+                _batch_tool_names.append(fn_name)
                 continue
 
             # --- Obtain tool_result ---
@@ -3497,8 +3758,13 @@ def run_tool_loop(agent: Dict[str, Any],
             _tool_call_key = f"{fn_name}|{json.dumps(args, sort_keys=True, default=str)}"
             _tool_call_window.append(_tool_call_key)
             _batch_tool_keys.append(_tool_call_key)
+            _batch_tool_names.append(fn_name)
 
-            if _tool_call_window.count(_tool_call_key) >= 5 and not _tool_args_force_stop_injected:
+            # Re-injectable rather than once-per-turn: after a force-stop the
+            # supervisor requires POST_FORCE_STOP_REARM_BATCHES judged batches
+            # before permitting another instruction (see loop_guard).
+            if (_tool_call_window.count(_tool_call_key) >= 5
+                    and _post_force_stop_supervisor.should_inject_force_stop()):
                 _logger.warning("Loop detected (%d/10 calls in window: %s) — injecting force-stop",
                                _tool_call_window.count(_tool_call_key), fn_name)
                 _qm_loop_msg = _qm_check_loop(
@@ -3546,11 +3812,14 @@ def run_tool_loop(agent: Dict[str, Any],
         # agent that starts doing real work is never terminated for it.
         # `repeated_keys` keeps the old protection for a loop that simply moved
         # to a different tool+args after the stop.
+        # `_batch_tool_names` lets the supervisor skip all-bookkeeping batches,
+        # which would otherwise launder the loop by resetting the counter.
         _repeated_keys = {
             _k for _k in set(_batch_tool_keys)
             if _tool_call_window.count(_k) >= 5
         }
-        if _post_force_stop_supervisor.evaluate_batch(_batch_tool_keys, _repeated_keys):
+        if _post_force_stop_supervisor.evaluate_batch(
+                _batch_tool_keys, _repeated_keys, _batch_tool_names):
             _logger.error("LLM still calling tools after force-stop — hard terminating (%s)",
                           _post_force_stop_supervisor.describe())
             error_msg = "LLM Error: Agent continued calling tools after loop-detection force-stop. Terminated."
@@ -3643,7 +3912,8 @@ def run_tool_loop(agent: Dict[str, Any],
 
         # Run message interceptors — plugins can inject system messages after intermediate responses
         from backend.plugin_manager import run_message_interceptors
-        for inj_msg in run_message_interceptors(agent_id, content, messages):
+        for inj_msg in run_message_interceptors(
+                agent_id, content, messages, session_id=session_id):
             messages.append(inj_msg)
 
     _logger.error("Maximum tool iterations reached (%d tool rounds, %d LLM calls)", _iteration, _llm_call_count)

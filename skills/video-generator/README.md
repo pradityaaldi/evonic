@@ -98,11 +98,18 @@ Global settings that affect all providers:
 | Field | Description |
 | --- | --- |
 | **Default Provider** | Provider used by `generate_video` when the call omits `provider`. Set it to `comfyui` to make ComfyUI the default. |
-| **Maximum Videos Per Request** | Per-call cap, `1`–`4`. Default `1`. |
-| **Requests Per Minute Per Agent** | Rolling per-agent request cap. Default `4`. |
-| **Maximum Concurrent Requests Per Agent** | In-flight cap, `1`–`4`. Default `1`. |
-| **Videos Per Day Per Agent** | Rolling daily quota. Default `10`. |
+| **Maximum Videos Per Request** | Videos made in one provider request, `1`–`4`. Default `1`. A call may ask for up to `8`: the ones over this limit are **queued** and made in batches of this size, one after another (never refused). |
+| **Requests Per Minute Per Agent** | Rolling per-agent request cap. Default `4`. A request over the cap waits in the queue until the window frees up. |
+| **Maximum Concurrent Requests Per Agent** | In-flight cap, `1`–`4`. Default `1`. Other requests of the agent (for example several `generate_video` calls started in parallel) wait first come first served until a running one finishes. |
+| **Videos Per Day Per Agent** | Rolling quota. Default `10`. A request that would pass it waits until enough videos leave the window. |
+| **Queue Wait (seconds)** | How long a request may wait in the queue before it is refused as rate limited, `1`–`86400`. Default `3600`. |
 | **Maximum Output Size (MB)** | Accepted artifact size, `1`–`512`. Default `200`. |
+
+> A setting above its cap (for example Maximum Concurrent Requests above `4`) is held to the cap instead of making every
+> request fail; a value that is not a positive number is still reported, naming the setting.
+
+> A queued call blocks until its turn comes and its videos are made, so the caller should run it in the background
+> (the video app plugin's `start_video` does) rather than hold a chat turn open.
 
 > After changing provider **code**, restart Evonic so the provider package is
 > reloaded. Changing `skill.json` settings only needs a page refresh.
@@ -115,6 +122,7 @@ agent input never reaches arbitrary nodes.
 | Input | Target selection |
 | --- | --- |
 | Prompt | The text node linked from the first sampler's `positive` input; else the first text-encoding node with a literal `text`; else a string node titled **"User Prompt"** (or an unambiguous single string node). |
+| Negative prompt | The text node linked from the first sampler's `negative` input; else a text-encoding node titled **"Negative"** with literal text; else a string primitive titled **"Negative"**. When the graph has no negative conditioning target, the prompt is not applied and a warning is returned. |
 | Seed | The first sampler / seed / noise node exposing `seed` or `noise_seed`. If the request omits a seed, one is generated per requested video. |
 | Size | The first latent/video node exposing `width`/`height`. If the request omits `size`, the workflow's own dimensions are used. |
 | FPS | The first node exposing `frame_rate`, `fps`, `frame_rate_value`, `fps_value`, or `frame_rate_float`, preferring video/create/combine nodes. |
@@ -124,6 +132,12 @@ agent input never reaches arbitrary nodes.
 If a requested value has no discoverable target, the provider leaves the
 workflow untouched and returns a `warnings` entry in the tool result rather than
 guessing at an unrelated node.
+
+> **Negative prompt availability depends on the template.** The adapter accepts
+> `negative_prompt`, but it can only apply it when the approved graph exposes a
+> negative conditioning input. Single-conditioning graphs such as the bundled
+> `Anim-H3` (MiniMax H3 with `BasicGuider`) have no negative target, so the
+> request succeeds with a warning and the graph is submitted unchanged.
 
 Known ComfyUI quirks handled automatically:
 
@@ -228,8 +242,8 @@ video file.`
 * Every outbound call goes through a bounded client: no redirects, size-capped
   responses, and same-origin paths only.
 * The workflow graph is administrator-approved. Agents can only supply prompt,
-  seed, size, fps and frame count — never node IDs, arbitrary inputs, or graph
-  structure.
+  negative prompt, seed, size, fps and frame count — never node IDs, arbitrary
+  inputs, or graph structure.
 * Returned artifacts are MIME/container-sniffed before they are written to
   `shared/agents/<agent>/artifacts/`.
 
@@ -239,5 +253,5 @@ video file.`
 
 The **Deterministic Mock** provider is for automated tests and local development
 only. It never contacts the network and produces a small animated GIF whose
-colors are derived from the prompt, size, frame count and seed. It is disabled by
-default and must be enabled explicitly.
+colors are derived from the prompt, negative prompt, size, frame count and seed.
+It is disabled by default and must be enabled explicitly.
